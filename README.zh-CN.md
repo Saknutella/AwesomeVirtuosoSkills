@@ -9,38 +9,56 @@
 ## 工具列表
 
 <details>
-<summary><strong>Schematic</strong> (1)</summary>
+<summary><strong>Schematic</strong> &nbsp;<code>1</code></summary>
 
-| 工具 | 单文件入口 | 用途简介 | 验证版本 |
-|---|---|---|---|
-| **[VPWL Visual Editor](skills/vpwl_visual_editor/README.zh-CN.md)** | [`vpwl_visual_editor.il`](skills/vpwl_visual_editor/vpwl_visual_editor.il) | `analogLib/vpwl` 可视化波形编辑器：画布点击/拖拽自动维护 `tvpairs`，内置模拟 IC 参数化预设，并与原生 Raw CDF 无缝双向切换。 | IC25.1 |
+<br>
+
+<table>
+  <tr>
+    <td width="340" align="center">
+      <a href="skills/vpwl_visual_editor/README.zh-CN.md">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="skills/vpwl_visual_editor/assets/xo_startup_dark.png">
+          <source media="(prefers-color-scheme: light)" srcset="skills/vpwl_visual_editor/assets/overlays_light.png">
+          <img src="skills/vpwl_visual_editor/assets/xo_startup_dark.png" width="320" alt="VPWL Visual Editor">
+        </picture>
+      </a>
+    </td>
+    <td valign="top">
+      <b><a href="skills/vpwl_visual_editor/README.zh-CN.md">VPWL Visual Editor</a></b> &nbsp;<code>IC25.1</code><br><br>
+      <code>analogLib/vpwl</code> 可视化波形编辑器——画布点击/拖拽自动维护 <code>tvpairs</code>，内置 7 类模拟 IC 参数化预设，并与原生 Raw CDF 无缝双向切换。<br><br>
+      <a href="skills/vpwl_visual_editor/README.zh-CN.md">详细文档</a> &middot;
+      <a href="skills/vpwl_visual_editor/vpwl_visual_editor.il"><code>vpwl_visual_editor.il</code></a>
+    </td>
+  </tr>
+</table>
 
 </details>
 
 <details>
-<summary><strong>Layout</strong> (0)</summary>
+<summary><strong>Layout</strong> &nbsp;<code>0</code></summary>
 
-| 工具 | 单文件入口 | 用途简介 | 验证版本 |
-|---|---|---|---|
-| *待补充* | — | — | — |
+<br>
 
-</details>
-
-<details>
-<summary><strong>Symbol</strong> (0)</summary>
-
-| 工具 | 单文件入口 | 用途简介 | 验证版本 |
-|---|---|---|---|
-| *待补充* | — | — | — |
+*待补充。*
 
 </details>
 
 <details>
-<summary><strong>Others</strong> (0)</summary>
+<summary><strong>Symbol</strong> &nbsp;<code>0</code></summary>
 
-| 工具 | 单文件入口 | 用途简介 | 验证版本 |
-|---|---|---|---|
-| *待补充* | — | — | — |
+<br>
+
+*待补充。*
+
+</details>
+
+<details>
+<summary><strong>Others</strong> &nbsp;<code>0</code></summary>
+
+<br>
+
+*待补充。*
 
 </details>
 

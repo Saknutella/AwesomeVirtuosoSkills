@@ -9,38 +9,56 @@
 ## Skills
 
 <details>
-<summary><strong>Schematic</strong> (1)</summary>
+<summary><strong>Schematic</strong> &nbsp;<code>1</code></summary>
 
-| Tool | Single-File | Summary | Tested On |
-|---|---|---|---|
-| **[VPWL Visual Editor](skills/vpwl_visual_editor/README.md)** | [`vpwl_visual_editor.il`](skills/vpwl_visual_editor/vpwl_visual_editor.il) | Interactive visual waveform editor for `analogLib/vpwl` with auto `tvpairs`, parametric analog presets, and seamless Raw CDF switching. | IC25.1 |
+<br>
+
+<table>
+  <tr>
+    <td width="340" align="center">
+      <a href="skills/vpwl_visual_editor/README.md">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="skills/vpwl_visual_editor/assets/xo_startup_dark.png">
+          <source media="(prefers-color-scheme: light)" srcset="skills/vpwl_visual_editor/assets/overlays_light.png">
+          <img src="skills/vpwl_visual_editor/assets/xo_startup_dark.png" width="320" alt="VPWL Visual Editor">
+        </picture>
+      </a>
+    </td>
+    <td valign="top">
+      <b><a href="skills/vpwl_visual_editor/README.md">VPWL Visual Editor</a></b> &nbsp;<code>IC25.1</code><br><br>
+      Interactive visual waveform editor for <code>analogLib/vpwl</code> — click/drag curves with auto <code>tvpairs</code>, 7 parametric analog presets, and seamless Raw CDF switching.<br><br>
+      <a href="skills/vpwl_visual_editor/README.md">Docs</a> &middot;
+      <a href="skills/vpwl_visual_editor/vpwl_visual_editor.il"><code>vpwl_visual_editor.il</code></a>
+    </td>
+  </tr>
+</table>
 
 </details>
 
 <details>
-<summary><strong>Layout</strong> (0)</summary>
+<summary><strong>Layout</strong> &nbsp;<code>0</code></summary>
 
-| Tool | Single-File | Summary | Tested On |
-|---|---|---|---|
-| *Coming soon* | — | — | — |
+<br>
 
-</details>
-
-<details>
-<summary><strong>Symbol</strong> (0)</summary>
-
-| Tool | Single-File | Summary | Tested On |
-|---|---|---|---|
-| *Coming soon* | — | — | — |
+*Coming soon.*
 
 </details>
 
 <details>
-<summary><strong>Others</strong> (0)</summary>
+<summary><strong>Symbol</strong> &nbsp;<code>0</code></summary>
 
-| Tool | Single-File | Summary | Tested On |
-|---|---|---|---|
-| *Coming soon* | — | — | — |
+<br>
+
+*Coming soon.*
+
+</details>
+
+<details>
+<summary><strong>Others</strong> &nbsp;<code>0</code></summary>
+
+<br>
+
+*Coming soon.*
 
 </details>
 
