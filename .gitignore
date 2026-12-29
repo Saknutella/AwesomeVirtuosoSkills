@@ -1,0 +1,23 @@
+# Cadence Virtuoso / EDA runtime files
+CDS.log*
+*.cdslck
+*.cdslck.*
+.cadence/
+libManager.log*
+panic.log
+*.ilc
+*.cxt
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Editors & OS
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.vscode/
+.idea/

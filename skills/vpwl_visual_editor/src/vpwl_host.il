@@ -1,0 +1,607 @@
+;; VPWL Visual Waveform Editor for Cadence Virtuoso Studio IC25.1
+;; Load: load("/path/to/vpwl_visual_editor.il") | Uninstall: vpwlVisUninstall()
+
+;; 1. Reload-safe State
+unless(boundp('vpwlVisInterceptQ) vpwlVisInterceptQ = t)
+unless(boundp('vpwlVisThemeOverride) vpwlVisThemeOverride = nil)
+unless(boundp('vpwlVisState) vpwlVisState = list(nil 'ipcBuf "" 'multiMenuTriggers t))
+
+;; 2. Utilities
+procedure(vpwlVisMods() '("td" "vo" "scale" "stretch" "pwlperiod" "twidth" "edgetype" "vdc"))
+procedure(vpwlVisP(cdf nm) cdf && cdfFindParamByName(cdf nm))
+procedure(vpwlVisIdx(item lst) let((m) when((m = member(item lst)) length(lst) - length(m))))
+
+procedure(vpwlVisProps()
+ let((res)
+  res = cons("delay" vpwlVisMods())
+  for(i 1 50 res = cons(sprintf(nil "t%d" i) cons(sprintf(nil "v%d" i) res)))
+  cons("tvpairs" res)))
+
+procedure(vpwlVisStr(v)
+ cond((stringp(v) v) (symbolp(v) get_pname(v)) (fixp(v) sprintf(nil "%d" v))
+  (numberp(v) sprintf(nil "%.15g" float(v))) (t "")))
+
+procedure(vpwlVisTrim(str)
+ let((s len a b)
+  s = vpwlVisStr(str) len = strlen(s) a = 1 b = len
+  while(a <= len && index(" \t\n\r" substring(s a 1)) a = a + 1)
+  while(b >= a && index(" \t\n\r" substring(s b 1)) b = b - 1)
+  if(a > b then "" else substring(s a b - a + 1))))
+
+procedure(vpwlVisNum(str @optional unit)
+ let((s r len lc)
+  when((s = vpwlVisTrim(str)) != ""
+   if((r = errset(cdfParseFloatString(s))) && numberp(car(r)) then float(car(r))
+   else when((len = strlen(s)) > 1 && unit
+    lc = substring(s len 1)
+    when((unit == "time" && member(lc '("s" "S"))) || (unit == "voltage" && member(lc '("V" "v")))
+     when((r = errset(cdfParseFloatString(substring(s 1 len - 1)))) && numberp(car(r)) float(car(r)))))))))
+
+procedure(vpwlVisNorm(str @optional unit)
+ let((s c)
+  if((s = vpwlVisTrim(str)) == "" then ""
+  else
+   c = buildString(parseString(s " \t\n\r") "")
+   if(vpwlVisNum(c unit) then c else s))))
+
+procedure(vpwlVisJStr(str)
+ let((s i ch acc)
+  s = vpwlVisStr(str) acc = list("\"")
+  for(i 1 strlen(s)
+   ch = substring(s i 1)
+   acc = cons(cond((ch == "\\" "\\\\") (ch == "\"" "\\\"") (ch == "\n" "\\n")
+    (ch == "\r" "\\r") (ch == "\t" "\\t") (t ch)) acc))
+  buildString(reverse(cons("\"" acc)) "")))
+
+procedure(vpwlVisJNum(v)
+ let((f) if(numberp(v) && (f = float(v)) == f && abs(f) < 1e308 then sprintf(nil "%.15g" f) else "null")))
+
+procedure(vpwlVisEnvGet(tool var)
+ let((r) when(envIsVal(tool var) && (r = errset(envGetVal(tool var))) car(r))))
+
+procedure(vpwlVisThemeFromStr(s)
+ let((lo)
+  when(stringp(s) && (lo = lowerCase(vpwlVisTrim(s))) != ""
+   cond((rexMatchp("light" lo) "light") (rexMatchp("dark" lo) "dark") (t nil)))))
+
+procedure(vpwlVisDetectTheme()
+ prog((ov r t1 path p line buf)
+  when(boundp('vpwlVisThemeOverride) && (ov = vpwlVisThemeFromStr(vpwlVisThemeOverride)) return(ov))
+  when(getd('_hiIsInDarkColorScheme) && (r = errset(_hiIsInDarkColorScheme()))
+   return(if(car(r) then "dark" else "light")))
+  when(getd('_hiGetStyleColorScheme) && (r = errset(_hiGetStyleColorScheme()))
+   when((t1 = vpwlVisThemeFromStr(car(r))) return(t1)))
+  when((t1 = vpwlVisThemeFromStr(getShellEnvVar("CDS_STYLE_THEME"))) return(t1))
+  when(lowerCase(vpwlVisTrim(getShellEnvVar("CDS_AUTO_LIGHT_THEME"))) == "all" return("light"))
+  foreach(pair '(("ui" "colorTheme") ("ui" "theme") ("graphic" "darkThemeService"))
+   when((t1 = vpwlVisThemeFromStr(vpwlVisEnvGet(car(pair) cadr(pair)))) return(t1)))
+  when(envIsVal("ui" "darkMode") && (r = errset(envGetVal("ui" "darkMode")))
+   return(if(car(r) then "dark" else "light")))
+  when((path = simplifyFilename("~/.cadence/ui/theme.json")) && isFile(path) &&
+   (r = errset(infile(path))) && (p = car(r))
+   buf = ""
+   while(gets(line p) buf = strcat(buf line))
+   errset(close(p))
+   when((t1 = vpwlVisThemeFromStr(buf)) return(t1)))
+  return("dark")))
+
+;; 3. Instance Detection, CDF Read/Write, Snapshot & Revert
+procedure(vpwlVisIsTargetInst(obj)
+ let((r)
+  and(dbobjectp(obj) obj~>objType == "inst" obj~>cellName == "vpwl"
+   (r = errset(cdfGetInstCDF(obj))) vpwlVisP(car(r) "tvpairs") t)))
+
+procedure(vpwlVisEditCV(inst)
+ let((cv) dbobjectp(inst) && dbobjectp((cv = inst~>cellView)) && member(cv~>mode '("a" "w" "s"))))
+
+procedure(vpwlVisCdfCb(instCDF cbStr)
+ let((cdfgData cdfgForm)
+  cdfgData = instCDF cdfgForm = nil
+  when(cdfgData && stringp(cbStr) && cbStr != "" errsetstring(cbStr))))
+
+procedure(vpwlVisRedraw(inst)
+ let((cv app r w0)
+  when(dbobjectp(inst)
+   cv = inst~>cellView
+   foreach(w hiGetWindowList()
+    app = hiGetAppType(w)
+    when(app && app != "Command Interpreter" && (r = errset(geGetWindowCellView(w))) && car(r) == cv
+     hiRedraw(w))))
+  when((w0 = vpwlVisState->win) && windowp(w0) errset(hiRedraw(w0))) t))
+
+procedure(vpwlVisTvp(cdf)
+ let((p v)
+  v = (p = vpwlVisP(cdf "tvpairs")) && p~>value
+  max(1 min(50 cond((fixp(v) v) (numberp(v) fix(v)) (stringp(v) atoi(v)) (t 2))))))
+
+procedure(vpwlVisCaptureSnapshot(inst)
+ let((cdf tracked cdfMap dbProps p)
+  cdf = cdfGetInstCDF(inst) tracked = vpwlVisProps()
+  foreach(nm tracked when((p = vpwlVisP(cdf nm)) cdfMap = cons(list(nm p~>value) cdfMap)))
+  foreach(pr copy(inst~>prop)
+   when(member(pr~>name tracked) dbProps = cons(list(pr~>name pr~>valueType pr~>value) dbProps)))
+  list(nil 'inst inst 'cdfMap cdfMap 'dbProps dbProps 'origModCounter inst~>cellView~>modifiedCounter)))
+
+procedure(vpwlVisApplyToInst(inst points modifiers)
+ prog((cdf n tvpP i p nm mE raw unit norm oldV defV isDef dP chkP chkN tN prevT prevI prevS errMsg)
+  cond(
+   (!dbobjectp(inst) return(list(nil 0 "Target vpwl instance is no longer valid")))
+   (!vpwlVisEditCV(inst) return(list(nil 0 "Schematic is read-only; switch to Edit mode first")))
+   (!(cdf = cdfGetInstCDF(inst)) return(list(nil 0 "Could not read instance CDF")))
+   (!listp(points) || !points return(list(nil 0 "At least 1 pair is required")))
+   ((n = length(points)) > 50 return(list(nil 50 sprintf(nil "Max 50 pairs (got %d)" n))))
+   (!(tvpP = vpwlVisP(cdf "tvpairs")) return(list(nil 0 "Instance lacks 'tvpairs' CDF param"))))
+  ;; Guard against non-monotonic numeric times before mutating CDF
+  i = 1
+  foreach(pt points
+   unless(errMsg
+    raw = vpwlVisNorm(car(pt) "time")
+    when((tN = vpwlVisNum(raw "time"))
+     if(prevT && tN < prevT then
+      errMsg = sprintf(nil "Non-monotonic time: t%d (%s) < t%d (%s)" i raw prevI prevS)
+     else prevT = tN prevI = i prevS = raw)))
+   i = i + 1)
+  when(errMsg return(list(nil 0 errMsg)))
+  tvpP~>value = n
+
+  ;; Active pairs 1..n & stale cleanup (n+1)..50
+  i = 1
+  foreach(pt points
+   when((p = vpwlVisP(cdf sprintf(nil "t%d" i))) p~>value = vpwlVisNorm(car(pt) "time"))
+   when((p = vpwlVisP(cdf sprintf(nil "v%d" i))) p~>value = vpwlVisNorm(cadr(pt) "voltage"))
+   i = i + 1)
+  for(i (n + 1) 50
+   foreach(pfx '("t" "v")
+    nm = sprintf(nil "%s%d" pfx i)
+    when((p = vpwlVisP(cdf nm)) p~>value = p~>defValue)
+    dbDeletePropByName(inst nm)))
+
+  ;; Modifiers & td callback
+  when(listp(modifiers)
+   foreach(m vpwlVisMods()
+    when((mE = assoc(m modifiers))
+     raw = vpwlVisStr(cadr(mE))
+     unit = cond((member(m '("td" "pwlperiod" "twidth")) "time")
+      (member(m '("vo" "vdc")) "voltage") (t nil))
+     norm = if(m == "edgetype" then
+      raw = vpwlVisTrim(raw) if(member(raw '("" "linear" "halfsine")) then raw else "")
+     else vpwlVisNorm(raw unit))
+     when((p = vpwlVisP(cdf m))
+      oldV = vpwlVisStr(p~>value) defV = vpwlVisStr(p~>defValue)
+      isDef = (norm == "" || norm == defV)
+      if(isDef then p~>value = p~>defValue dbDeletePropByName(inst m) else p~>value = norm)
+      when(m == "td" && oldV != norm
+       vpwlVisCdfCb(cdf p~>callback)
+       when(isDef && (dP = vpwlVisP(cdf "delay")) && vpwlVisStr(dP~>value) == vpwlVisStr(dP~>defValue)
+        dbDeletePropByName(inst "delay")))))))
+
+  vpwlVisRedraw(inst)
+  chkN = if((chkP = vpwlVisP(cdfGetInstCDF(inst) "tvpairs")) then chkP~>value else 0)
+  nm = vpwlVisStr(inst~>name)
+  if(chkN == n then return(list(t chkN sprintf(nil "Applied %d pairs to %s" chkN nm)))
+  else return(list(nil chkN sprintf(nil "Readback mismatch on %s (expected %d, got %L)" nm n chkN))))))
+
+procedure(vpwlVisRestoreSnapshot()
+ prog((snap inst cdf origDb origCdf p)
+  unless((snap = vpwlVisState->snapshot) && vpwlVisEditCV((inst = snap->inst)) return(nil))
+  cdf = cdfGetInstCDF(inst)
+  foreach(pName vpwlVisProps()
+   origDb = assoc(pName snap->dbProps) origCdf = assoc(pName snap->cdfMap)
+   p = vpwlVisP(cdf pName)
+   if(origDb then
+    when(p && origCdf p~>value = cadr(origCdf))
+    dbReplaceProp(inst pName cadr(origDb) caddr(origDb))
+   else
+    when(p p~>value = p~>defValue)
+    dbDeletePropByName(inst pName)))
+  vpwlVisRedraw(inst) return(t)))
+
+;; 4. JSON Serialization & Window Position Helpers
+procedure(vpwlVisValidPos(pos)
+ let((r x y)
+  when(listp(pos) && numberp(car(pos)) && numberp(cadr(pos))
+   x = if((r = errset(round(float(car(pos))))) then car(r) else fix(car(pos)))
+   y = if((r = errset(round(float(cadr(pos))))) then car(r) else fix(cadr(pos)))
+   list(x y))))
+
+procedure(vpwlVisWmOffsets()
+ let((r off)
+  off = getd('hiGetWMOffsets) && (r = errset(hiGetWMOffsets())) && car(r)
+  if(listp(off) && numberp(car(off)) && numberp(cadr(off)) then
+   list(fix(car(off)) fix(cadr(off)))
+  else list(0 0))))
+
+procedure(vpwlVisScreenMax()
+ let((r sc)
+  sc = or(
+   (getd('hiGetMaxScreenCoords) && (r = errset(hiGetMaxScreenCoords(t))) && listp(car(r)) && car(r))
+   (getd('hiGetMaxScreenCoords) && (r = errset(hiGetMaxScreenCoords())) && listp(car(r)) && car(r))
+   (getd('hiGetScreenSize) && (r = errset(hiGetScreenSize())) && listp(car(r)) && listp(caar(r)) && caar(r)))
+  when(listp(sc) && numberp(car(sc)) && numberp(cadr(sc))
+   list(fix(car(sc)) fix(cadr(sc))))))
+
+procedure(vpwlVisGetFormOuterPos(f)
+ let((r loc off)
+  when(f && (r = errset(hiGetFormLocation(f))) && (loc = vpwlVisValidPos(car(r)))
+   off = vpwlVisWmOffsets()
+   list(car(loc) - car(off) cadr(loc) - cadr(off)))))
+
+procedure(vpwlVisFormClientPos(outerPos)
+ let((p off wx wy cx cy scr mx my fw fh r)
+  when((p = vpwlVisValidPos(outerPos))
+   off = vpwlVisWmOffsets() wx = car(off) wy = cadr(off)
+   cx = car(p) + wx cy = cadr(p) + wy
+   when((scr = vpwlVisScreenMax())
+    mx = car(scr) my = cadr(scr) fw = 488 fh = 520
+    when(boundp('schObjPropForm) && schObjPropForm &&
+     (r = errset(hiGetFormSize(schObjPropForm))) && listp(car(r)) && numberp(caar(r)) && caar(r) > 100
+     fw = fix(caar(r))
+     when(numberp(cadar(r)) && cadar(r) > 100 fh = min(520 fix(cadar(r)))))
+    when(mx > 0 cx = max(wx min(cx max(wx mx - min(fw mx)))))
+    when(my > 0 cy = max(wy min(cy max(wy my - min(fh my))))))
+   list(cx cy))))
+
+procedure(vpwlVisLoadJson(inst)
+ let((cdf cv tvp i tP vP tV vV ptP modP mP pos posJson)
+  cdf = cdfGetInstCDF(inst) cv = inst~>cellView tvp = vpwlVisTvp(cdf)
+  pos = vpwlVisValidPos(vpwlVisState->switchPos)
+  vpwlVisState->switchPos = nil
+  posJson = if(pos then sprintf(nil ",\"pos\":[%d,%d]" car(pos) cadr(pos)) else "")
+  for(i 1 tvp
+   tP = vpwlVisP(cdf sprintf(nil "t%d" i)) vP = vpwlVisP(cdf sprintf(nil "v%d" i))
+   tV = vpwlVisStr(tP && tP~>value) vV = if(vP then vpwlVisStr(vP~>value) else "0")
+   ptP = cons(sprintf(nil "{\"t\":%s,\"v\":%s,\"tNum\":%s,\"vNum\":%s}"
+    vpwlVisJStr(tV) vpwlVisJStr(vV)
+    vpwlVisJNum(vpwlVisNum(tV "time")) vpwlVisJNum(vpwlVisNum(vV "voltage"))) ptP))
+  modP = mapcar(lambda((m)
+   mP = vpwlVisP(cdf m)
+   sprintf(nil "%s:%s" vpwlVisJStr(m) vpwlVisJStr(mP && mP~>value))) vpwlVisMods())
+  sprintf(nil
+   "{\"cmd\":\"load_inst\",\"instance\":{\"lib\":%s,\"cell\":%s,\"view\":%s,\"name\":%s,\"masterLib\":%s,\"masterCell\":%s},\"tvpairs\":%d,\"maxPairs\":50,\"points\":[%s],\"modifiers\":{%s},\"interceptQ\":%s,\"theme\":%s%s}"
+   vpwlVisJStr(cv && cv~>libName) vpwlVisJStr(cv && cv~>cellName) vpwlVisJStr(cv && cv~>viewName)
+   vpwlVisJStr(inst~>name) vpwlVisJStr(inst~>libName) vpwlVisJStr(inst~>cellName)
+   tvp buildString(reverse(ptP) ",") buildString(modP ",")
+   if(vpwlVisInterceptQ then "true" else "false")
+   vpwlVisJStr(vpwlVisDetectTheme()) posJson)))
+
+procedure(vpwlVisSendTheme(@optional theme)
+ let((cid r th)
+  cid = vpwlVisState->cid
+  th = or(vpwlVisThemeFromStr(theme) vpwlVisDetectTheme())
+  when(cid && vpwlVisState->ready && (r = errset(ipcIsAliveProcess(cid))) && car(r)
+   vpwlVisSend(cid sprintf(nil "{\"cmd\":\"set_theme\",\"theme\":%s}" vpwlVisJStr(th)))) th))
+
+procedure(vpwlVisStatus(cid ok act tvp msg)
+ vpwlVisSend(cid sprintf(nil
+  "{\"cmd\":\"status\",\"ok\":%s,\"action\":%s,\"tvpairs\":%d,\"message\":%s}"
+  if(ok then "true" else "false") vpwlVisJStr(act)
+  if(fixp(tvp) then tvp else 0) vpwlVisJStr(msg))))
+
+;; 5. Embedded GUI Payload Placeholder (Replaced by build_single_file.py)
+;; @@VPWL_GUI_PAYLOAD_BEGIN@@
+procedure(vpwlVisGuiPayloadChunks()
+  nil
+)
+;; @@VPWL_GUI_PAYLOAD_END@@
+
+;; 6. Bindkey & Raw CDF Helpers
+procedure(vpwlVisCallOrigQ()
+ let((win app e orig)
+  win = hiGetCurrentWindow() app = win && hiGetAppType(win)
+  e = or(app && assoc(app vpwlVisState->origBindKeys) assoc("Schematics" vpwlVisState->origBindKeys))
+  orig = e && cadr(e)
+  if(!stringp(orig) || orig == "" || orig == "vpwlVisEditPropOrVisual()" || orig == "schHiObjectProperty()" then
+   schHiObjectProperty()
+  else errsetstring(orig))))
+
+procedure(vpwlVisInvokeRawCDF()
+ let((s inst win pos cpos f ciw oldFP tries)
+  s = vpwlVisState inst = s->rawCdfInst win = s->rawCdfWin
+  pos = s->switchPos tries = or(s->rawCdfTries 0)
+  if(pos && boundp('schObjPropForm) && (f = schObjPropForm) && hiIsFormDisplayed(f) && tries < 4 then
+   s->rawCdfTries = tries + 1
+   errset(hiFormCancel(f))
+   hiRegTimer("vpwlVisInvokeRawCDF()" 1)
+  else
+   s->switchPos = nil s->rawCdfTries = nil
+   when(win && windowp(win)
+    hiSetCurrentWindow(win)
+    when(dbobjectp(inst) errset(geDeselectAll(win)) errset(geSelectObject(inst))))
+   cpos = vpwlVisFormClientPos(pos)
+   if(cpos then
+    ciw = hiGetCIWindow()
+    oldFP = ciw && ciw->formPlacement
+    when(ciw errset(ciw->formPlacement = "default"))
+    if(boundp('schObjPropForm) && (f = schObjPropForm) && !hiIsFormDisplayed(f) then
+     errset(hiDisplayForm(f cpos))
+    else
+     errset(hiSetFormPosition(cpos))
+     errset(hiStoreFormLocation('schObjPropForm cpos)))
+    vpwlVisCallOrigQ()
+    when(ciw && stringp(oldFP) errset(ciw->formPlacement = oldFP))
+   else
+    vpwlVisCallOrigQ())) t))
+
+procedure(vpwlVisOpenRawCDF() vpwlVisCallOrigQ())
+
+procedure(vpwlVisInjectPropBtn(f)
+ let((btn bf)
+  when(f && !get(f 'vpwlVisPropBtn) && vpwlVisIsTargetInst(f~>objId)
+   btn = hiCreateButton(?name 'vpwlVisPropBtn ?buttonText "Visual PWL Editor..." ?callback "vpwlVisSwitchFromRawCDF()")
+   when(errset(hiAddField(f list(btn 296:26 164:28)))
+    when((bf = get(f 'basic)) && listp(bf)
+     putpropq(bf append(get(bf 'fieldList) list(list(btn 'btn0 nil nil nil))) fieldList)))) t))
+
+procedure(vpwlVisCdfFormInit(cdfId)
+ let((orig f)
+  when((orig = vpwlVisState->origVpwlFormInit) && stringp(orig) && orig != "" && orig != "vpwlVisCdfFormInit"
+   errset(funcall(stringToSymbol(orig) cdfId)))
+  when(boundp('schObjPropForm) && (f = schObjPropForm) &&
+   (!boundp('cdfgForm) || !cdfgForm || eq(cdfgForm f))
+   vpwlVisInjectPropBtn(f)) t))
+
+procedure(vpwlVisSwitchFromRawCDF()
+ let((f inst win)
+  when(boundp('schObjPropForm) && (f = schObjPropForm)
+   inst = f~>objId win = f~>windowId)
+  when(vpwlVisIsTargetInst(inst)
+   vpwlVisState->switchInst = inst vpwlVisState->switchWin = win
+   hiRegTimer("vpwlVisDoSwitchFromRawCDF()" 1)) t))
+
+procedure(vpwlVisDoSwitchFromRawCDF()
+ let((s inst win f pos)
+  s = vpwlVisState inst = s->switchInst win = s->switchWin
+  s->switchInst = nil s->switchWin = nil
+  when(boundp('schObjPropForm) && (f = schObjPropForm) && hiIsFormDisplayed(f)
+   unless(vpwlVisIsTargetInst(inst) inst = f~>objId win = f~>windowId)
+   pos = vpwlVisGetFormOuterPos(f)
+   errset(hiFormDone(f)))
+  if(vpwlVisIsTargetInst(inst) &&
+   !(boundp('schObjPropForm) && schObjPropForm && hiIsFormDisplayed(schObjPropForm)) then
+   s->switchPos = pos
+   vpwlVisOpen(inst win)
+  else s->switchPos = nil) t))
+
+procedure(vpwlVisInstallCdfHook()
+ let((dd base orig f)
+  when((dd = ddGetObj("analogLib" "vpwl")) && (base = cdfGetBaseCellCDF(dd))
+   unless(vpwlVisState->cdfHookSaved
+    orig = base~>formInitProc
+    vpwlVisState->origVpwlFormInit = if(stringp(orig) && orig != "" && orig != "vpwlVisCdfFormInit" then orig else nil)
+    vpwlVisState->cdfHookSaved = t)
+   putpropq(base "vpwlVisCdfFormInit" formInitProc)
+   when(boundp('schObjPropForm) && (f = schObjPropForm) && hiIsFormDisplayed(f)
+    vpwlVisInjectPropBtn(f))) t))
+
+procedure(vpwlVisRemoveCdfHook()
+ let((dd base orig f btn bf)
+  when((dd = ddGetObj("analogLib" "vpwl")) && (base = cdfGetBaseCellCDF(dd))
+   orig = vpwlVisState->origVpwlFormInit
+   when(base~>formInitProc == "vpwlVisCdfFormInit"
+    putpropq(base if(stringp(orig) then orig else "") formInitProc)))
+  vpwlVisState->cdfHookSaved = nil vpwlVisState->origVpwlFormInit = nil
+  when(boundp('schObjPropForm) && (f = schObjPropForm) && (btn = get(f 'vpwlVisPropBtn))
+   when((bf = get(f 'basic)) && listp(bf)
+    putpropq(bf setof(e get(bf 'fieldList) car(e) != btn) fieldList))
+   errset(hiDeleteField(f 'vpwlVisPropBtn))) t))
+
+;; 7. Zero-Temp-File Async IPC Bridge (zlib+b64, zero double-quotes for cdsServIpc)
+procedure(vpwlVisPythonCmd()
+ "env -u LD_LIBRARY_PATH -u PYTHONHOME -u PYTHONPATH GDK_BACKEND=x11 /usr/bin/python3 -u -c 'import base64,itertools,sys,zlib; a=sys.argv[1:]; sys.argv[:]=[a[2]]; print(chr(40)+chr(34)+a[0]+chr(34)+chr(41),flush=True); d=str().join(itertools.takewhile(lambda l: l.strip()!=a[1],sys.stdin)); d.strip() and exec(compile(zlib.decompress(base64.b64decode(d)),a[2],a[3]),{a[4]:a[5],a[6]:a[2]})' boot __VPWL_END__ vpwl_gui exec __name__ __main__ __file__")
+
+procedure(vpwlVisSend(cid line)
+ when(cid && stringp(line) errset(ipcWriteProcess(cid strcat(line "\n"))) t))
+
+procedure(vpwlVisClearIpc()
+ let((s) s = vpwlVisState s->cid = nil s->booted = nil s->ready = nil s->ipcBuf = "" s->dirty = nil t))
+
+procedure(vpwlVisStopGui()
+ let((cid wasReady r)
+  cid = vpwlVisState->cid wasReady = vpwlVisState->ready vpwlVisClearIpc()
+  when(cid && (r = errset(ipcIsAliveProcess(cid))) && car(r)
+   when(wasReady vpwlVisSend(cid "{\"cmd\":\"close\"}"))
+   errset(ipcKillProcess(cid))) t))
+
+procedure(vpwlVisSendPayload(cid)
+ let((chunks batch n)
+  if(!(chunks = vpwlVisGuiPayloadChunks()) then
+   warn("VPWL Visual Editor: Embedded GUI payload is empty.") vpwlVisStopGui() nil
+  else
+   n = 0
+   foreach(ch chunks
+    batch = cons(ch batch) n = n + 1
+    when(n >= 22 vpwlVisSend(cid buildString(reverse(batch) "\n")) batch = nil n = 0))
+   vpwlVisSend(cid buildString(reverse(cons("__VPWL_END__" batch)) "\n"))
+   vpwlVisState->booted = t t)))
+
+procedure(vpwlVisHandleLine(cid line)
+ let((s parsed msg cmd inst res ok tvp)
+  s = vpwlVisState parsed = errset(car(linereadstring(line)))
+  when(parsed && listp(car(parsed)) && stringp((cmd = car((msg = car(parsed)))))
+   inst = s->inst
+   case(cmd
+    ("boot" vpwlVisSendPayload(cid))
+    ("ready" s->ready = t when(dbobjectp(inst) vpwlVisSend(cid vpwlVisLoadJson(inst))))
+    (("apply" "ok")
+     res = vpwlVisApplyToInst(inst cadr(msg) caddr(msg))
+     when(car(res) s->dirty = (cmd == "apply"))
+     vpwlVisStatus(cid car(res) cmd cadr(res) caddr(res))
+     when(car(res) && cmd == "ok" vpwlVisSend(cid "{\"cmd\":\"close\"}")))
+    ("revert"
+     when((ok = vpwlVisRestoreSnapshot()) s->dirty = nil)
+     if(ok && dbobjectp(inst) then
+      vpwlVisSend(cid vpwlVisLoadJson(inst))
+      vpwlVisStatus(cid t "revert" vpwlVisTvp(cdfGetInstCDF(inst))
+       sprintf(nil "Reverted %s to original state" vpwlVisStr(inst~>name)))
+     else vpwlVisStatus(cid nil "revert" 0 "Could not revert instance")))
+    ("cancel"
+     when(s->dirty vpwlVisRestoreSnapshot() s->dirty = nil)
+     vpwlVisSend(cid "{\"cmd\":\"close\"}"))
+    ("switch_raw_cdf"
+     res = vpwlVisApplyToInst(inst cadr(msg) caddr(msg))
+     vpwlVisStatus(cid car(res) cmd cadr(res) caddr(res))
+     when(car(res)
+      s->dirty = nil s->rawCdfInst = inst s->rawCdfWin = s->win
+      s->switchPos = vpwlVisValidPos(cadddr(msg)) s->rawCdfTries = 0
+      vpwlVisSend(cid "{\"cmd\":\"close\"}")
+      hiRegTimer("vpwlVisInvokeRawCDF()" 1)))
+    ("open_raw_cdf"
+     s->rawCdfInst = inst s->rawCdfWin = s->win
+     hiRegTimer("vpwlVisInvokeRawCDF()" 1)
+     tvp = if(dbobjectp(inst) then vpwlVisTvp(cdfGetInstCDF(inst)) else 0)
+     vpwlVisStatus(cid t "open_raw_cdf" tvp "Opened Virtuoso Edit Object Properties"))
+    ("closed" when(cid == s->cid vpwlVisClearIpc())))) t))
+
+procedure(vpwlVisIpcDataCB(cid data)
+ let((s buf rest n line)
+  s = vpwlVisState
+  when(cid == s->cid && stringp(data)
+   buf = strcat(s->ipcBuf data)
+   while((rest = index(buf "\n"))
+    n = strlen(buf) - strlen(rest)
+    line = if(n > 0 then substring(buf 1 n) else "")
+    when((n = strlen(line)) > 0 && substring(line n 1) == "\r"
+     line = if(n > 1 then substring(line 1 n - 1) else ""))
+    buf = if((n = strlen(rest)) > 1 then substring(rest 2 n - 1) else "")
+    when(line != "" vpwlVisHandleLine(cid line)))
+   s->ipcBuf = buf) t))
+
+procedure(vpwlVisIpcErrCB(_cid data)
+ let((s) when(stringp(data) && (s = vpwlVisTrim(data)) != "" printf("VPWL Visual Editor [gui]: %s\n" s)) t))
+
+procedure(vpwlVisIpcPostCB(cid _status) when(cid == vpwlVisState->cid vpwlVisClearIpc()) t)
+
+procedure(vpwlVisLaunchGui()
+ let((cid)
+  vpwlVisStopGui()
+  cid = ipcBeginProcess(vpwlVisPythonCmd() "" 'vpwlVisIpcDataCB 'vpwlVisIpcErrCB 'vpwlVisIpcPostCB)
+  vpwlVisState->cid = cid cid))
+
+;; 8. User Entrypoints
+procedure(vpwlVisOpen(inst @optional win)
+ prog((s cid r sameInst)
+  unless(vpwlVisIsTargetInst(inst) warn("VPWL Visual Editor: Not a compatible vpwl instance.") return(nil))
+  s = vpwlVisState sameInst = (s->inst == inst)
+  s->inst = inst s->win = if(win && windowp(win) then win else hiGetCurrentWindow())
+  when(!sameInst || !s->dirty || !s->snapshot
+   s->snapshot = vpwlVisCaptureSnapshot(inst) s->dirty = nil)
+  cid = s->cid
+  if(cid && (r = errset(ipcIsAliveProcess(cid))) && car(r) then
+   when(s->ready vpwlVisSend(cid vpwlVisLoadJson(inst)) vpwlVisSend(cid "{\"cmd\":\"raise\"}"))
+   return(cid)
+  else return(vpwlVisLaunchGui()))))
+
+procedure(vpwlVisOpenSelected()
+ prog((win targets)
+  unless((win = hiGetCurrentWindow()) warn("VPWL Visual Editor: No active schematic window.") return(nil))
+  targets = setof(obj geGetSelSet(win) vpwlVisIsTargetInst(obj))
+  unless(targets printf("VPWL Visual Editor: Select an analogLib/vpwl instance first.\n") return(nil))
+  when(cdr(targets) printf("VPWL Visual Editor: Multiple vpwl selected; opening %s.\n" vpwlVisStr(car(targets)~>name)))
+  vpwlVisState->switchPos = nil
+  return(vpwlVisOpen(car(targets) win))))
+
+procedure(vpwlVisEditPropOrVisual()
+ let((win r sel)
+  win = hiGetCurrentWindow()
+  sel = win && (r = errset(geGetSelSet(win))) && car(r)
+  if(vpwlVisInterceptQ && sel && null(cdr(sel)) && vpwlVisIsTargetInst(car(sel)) then
+   vpwlVisState->switchPos = nil
+   vpwlVisOpen(car(sel) win)
+  else vpwlVisCallOrigQ())))
+
+;; 9. Menu, Triggers & Bindkeys (Calibre-preserving)
+procedure(vpwlVisSyncQ()
+ let((lbl)
+  lbl = if(vpwlVisInterceptQ then "Toggle 'q' Interception for vpwl [ON]"
+   else "Toggle 'q' Interception for vpwl [OFF]")
+  when(boundp('vpwlVisMenu) && vpwlVisMenu errset(hiSetMenuItemText(vpwlVisMenu 'vpwlVisItemToggleQ lbl)))
+  lbl))
+
+procedure(vpwlVisEnsureMenu()
+ unless(boundp('vpwlVisMenu) && vpwlVisMenu
+  hiCreatePulldownMenu('vpwlVisMenu "VPWL Editor"
+   mapcar(lambda((x)
+     if(cdr(x) then hiCreateMenuItem(?name car(x) ?itemText cadr(x) ?callback caddr(x))
+     else hiCreateSeparatorMenuItem(?name car(x))))
+    list('(vpwlVisItemOpen "Open Visual Editor for Selected vpwl" "vpwlVisOpenSelected()")
+         '(vpwlVisItemRawCdf "Standard Edit Object Properties (q)" "vpwlVisOpenRawCDF()")
+         '(vpwlVisSep1)
+         list('vpwlVisItemToggleQ vpwlVisSyncQ() "vpwlVisToggleInterceptQ()")
+         '(vpwlVisSep2)
+         '(vpwlVisItemUninstall "Uninstall VPWL Visual Editor" "vpwlVisUninstall()")))))
+ vpwlVisSyncQ() vpwlVisMenu)
+
+procedure(vpwlVisSetInterceptQ(flag)
+ vpwlVisInterceptQ = if(flag then t else nil)
+ vpwlVisSyncQ()
+ printf("VPWL Visual Editor: '<Key>q' interception is now %s.\n" if(vpwlVisInterceptQ then "ENABLED" else "DISABLED"))
+ vpwlVisInterceptQ)
+
+procedure(vpwlVisToggleInterceptQ() vpwlVisSetInterceptQ(!vpwlVisInterceptQ))
+
+procedure(vpwlVisMenuTrigger(args)
+ let((menu orig origMenus)
+  menu = vpwlVisEnsureMenu() orig = vpwlVisState->origMenuTrig
+  if(!vpwlVisState->multiMenuTriggers && orig && orig != 'vpwlVisMenuTrigger && getd(orig) then
+   origMenus = funcall(orig args)
+   cond((!listp(origMenus) list(menu))
+    (member(menu origMenus) || member('vpwlVisMenu origMenus) origMenus)
+    (t append(origMenus list(menu))))
+  else list(menu))))
+
+procedure(vpwlVisInstall()
+ let((s menu ai curT curL origT r menus hIdx trimmed prefixes saved orig)
+  s = vpwlVisState menu = vpwlVisEnsureMenu()
+  when((ai = deGetAppInfo("schematic"))
+   curT = ai->userMenuTrigger curL = ai->userMenuTrigList
+   unless(s->triggersSaved
+    s->origMenuTrig = if(curT && curT != 'vpwlVisMenuTrigger then curT else nil)
+    s->origMenuTrigList = remove('vpwlVisMenuTrigger copy(curL))
+    s->triggersSaved = t)
+   unless(curT == 'vpwlVisMenuTrigger || member('vpwlVisMenuTrigger curL)
+    deRegUserTriggers("schematic" nil 'vpwlVisMenuTrigger nil))
+   ai = deGetAppInfo("schematic") origT = s->origMenuTrig
+   s->multiMenuTriggers = if(origT then if(member(origT ai->userMenuTrigList) then t else nil) else t))
+  foreach(w hiGetWindowList()
+   r = errset(deGetViewType(w))
+   when((r && member(car(r) '("schematic" "schematicXL" "artist-schematic" "explorer-schematic" "maestro-schematic"))) ||
+    member(hiGetAppType(w) '("Schematics" "Schematics XL"))
+    menus = hiGetBannerMenus(w)
+    unless(member('vpwlVisMenu menus)
+     hIdx = vpwlVisIdx('ciwvHelpMenu menus)
+     errset(hiInsertBannerMenu(w menu if(hIdx then hIdx else length(menus)))))))
+  trimmed = mapcar('vpwlVisTrim setof(p hiGetBindKeyPrefixList() stringp(p)))
+  prefixes = setof(c '("Schematics" "Schematics XL" "Schematics_XL") member(c trimmed))
+  unless(s->bindkeysSaved
+   foreach(pref prefixes
+    orig = hiGetBindKey(pref "<Key>q")
+    when(stringp(orig) && orig != "vpwlVisEditPropOrVisual()" saved = cons(list(pref orig) saved)))
+   s->origBindKeys = reverse(saved) s->bindkeysSaved = t)
+  foreach(pref prefixes hiSetBindKey(pref "<Key>q" "vpwlVisEditPropOrVisual()"))
+  vpwlVisInstallCdfHook()
+  s->installed = t
+  printf("VPWL Visual Editor installed (select vpwl + press 'q' or use VPWL Editor menu).\n") t))
+
+procedure(vpwlVisUninstall()
+ let((s ai ka km kp idx)
+  s = vpwlVisState vpwlVisStopGui() vpwlVisRemoveCdfHook()
+  foreach(e s->origBindKeys
+   when(stringp(car(e)) && stringp(cadr(e)) errset(hiSetBindKey(car(e) "<Key>q" cadr(e)))))
+  s->bindkeysSaved = nil s->origBindKeys = nil
+  when((ai = deGetAppInfo("schematic"))
+   ka = or(copy(ai->userAppTrigList) when(ai->userAppTrigger list(ai->userAppTrigger)))
+   km = or(remove('vpwlVisMenuTrigger copy(ai->userMenuTrigList))
+    when(ai->userMenuTrigger && ai->userMenuTrigger != 'vpwlVisMenuTrigger list(ai->userMenuTrigger))
+    copy(s->origMenuTrigList))
+   kp = or(copy(ai->userPostInstallTrigList) when(ai->userPostInstallTrigger list(ai->userPostInstallTrigger)))
+   deUnRegUserTriggers("schematic")
+   foreach(tr ka deRegUserTriggers("schematic" tr nil nil))
+   foreach(tr km deRegUserTriggers("schematic" nil tr nil))
+   foreach(tr kp deRegUserTriggers("schematic" nil nil tr)))
+  s->triggersSaved = nil s->origMenuTrig = nil s->origMenuTrigList = nil
+  foreach(w hiGetWindowList()
+   when((idx = vpwlVisIdx('vpwlVisMenu hiGetBannerMenus(w))) errset(hiDeleteBannerMenu(w idx))))
+  s->installed = nil s->switchPos = nil s->rawCdfTries = nil
+  printf("VPWL Visual Editor uninstalled cleanly.\n") t))
+
+vpwlVisInstall()
