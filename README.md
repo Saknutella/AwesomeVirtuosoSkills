@@ -8,21 +8,39 @@
 
 ## Skills
 
-### Schematic
+<details>
+<summary><strong>Schematic</strong> (1)</summary>
+
+| Tool | Single-File | Summary | Tested On |
+|---|---|---|---|
+| **[VPWL Visual Editor](skills/vpwl_visual_editor/README.md)** | [`vpwl_visual_editor.il`](skills/vpwl_visual_editor/vpwl_visual_editor.il) | Interactive visual waveform editor for `analogLib/vpwl` with auto `tvpairs`, parametric analog presets, and seamless Raw CDF switching. | IC25.1 |
+
+</details>
 
 <details>
-<summary><strong>VPWL Visual Editor</strong> — Visual waveform editor for <code>analogLib/vpwl</code> (<code>IC25.1</code>)</summary>
+<summary><strong>Layout</strong> (0)</summary>
 
-<br>
+| Tool | Single-File | Summary | Tested On |
+|---|---|---|---|
+| *Coming soon* | — | — | — |
 
-Interactive visual waveform editor for `analogLib/vpwl` — click/drag curves with auto `tvpairs`, parametric analog presets, and seamless same-position Raw CDF switching.
+</details>
 
-- **Docs & Shortcuts:** [README](skills/vpwl_visual_editor/README.md)
-- **Single-file SKILL:** [`vpwl_visual_editor.il`](skills/vpwl_visual_editor/vpwl_visual_editor.il)
+<details>
+<summary><strong>Symbol</strong> (0)</summary>
 
-<p>
-  <img src="skills/vpwl_visual_editor/assets/xo_startup_dark.png" width="600" alt="VPWL Visual Editor">
-</p>
+| Tool | Single-File | Summary | Tested On |
+|---|---|---|---|
+| *Coming soon* | — | — | — |
+
+</details>
+
+<details>
+<summary><strong>Others</strong> (0)</summary>
+
+| Tool | Single-File | Summary | Tested On |
+|---|---|---|---|
+| *Coming soon* | — | — | — |
 
 </details>
 

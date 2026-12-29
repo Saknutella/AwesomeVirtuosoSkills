@@ -8,21 +8,39 @@
 
 ## 工具列表
 
-### Schematic
+<details>
+<summary><strong>Schematic</strong> (1)</summary>
+
+| 工具 | 单文件入口 | 用途简介 | 验证版本 |
+|---|---|---|---|
+| **[VPWL Visual Editor](skills/vpwl_visual_editor/README.zh-CN.md)** | [`vpwl_visual_editor.il`](skills/vpwl_visual_editor/vpwl_visual_editor.il) | `analogLib/vpwl` 可视化波形编辑器：画布点击/拖拽自动维护 `tvpairs`，内置模拟 IC 参数化预设，并与原生 Raw CDF 无缝双向切换。 | IC25.1 |
+
+</details>
 
 <details>
-<summary><strong>VPWL Visual Editor</strong> — <code>analogLib/vpwl</code> 可视化波形编辑器 (<code>IC25.1</code>)</summary>
+<summary><strong>Layout</strong> (0)</summary>
 
-<br>
+| 工具 | 单文件入口 | 用途简介 | 验证版本 |
+|---|---|---|---|
+| *待补充* | — | — | — |
 
-`analogLib/vpwl` 可视化波形编辑器——画布点击/拖拽自动维护 `tvpairs`，内置模拟 IC 参数化预设，并与原生 Raw CDF 同位置无缝双向切换。
+</details>
 
-- **完整说明与快捷键：** [README](skills/vpwl_visual_editor/README.zh-CN.md)
-- **单文件 SKILL：** [`vpwl_visual_editor.il`](skills/vpwl_visual_editor/vpwl_visual_editor.il)
+<details>
+<summary><strong>Symbol</strong> (0)</summary>
 
-<p>
-  <img src="skills/vpwl_visual_editor/assets/xo_startup_dark.png" width="600" alt="VPWL Visual Editor">
-</p>
+| 工具 | 单文件入口 | 用途简介 | 验证版本 |
+|---|---|---|---|
+| *待补充* | — | — | — |
+
+</details>
+
+<details>
+<summary><strong>Others</strong> (0)</summary>
+
+| 工具 | 单文件入口 | 用途简介 | 验证版本 |
+|---|---|---|---|
+| *待补充* | — | — | — |
 
 </details>
 
