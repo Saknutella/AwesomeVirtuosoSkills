@@ -1,64 +1,68 @@
 # AwesomeVirtuosoSkills
 
-> 让 Virtuoso 乖一点的 SKILL 小插件合集 —— 专治各种反人类操作，少点几个弹窗，干活舒服点，发际线留久点 ✨
+**English** | [简体中文](README.zh-CN.md)
 
-每个工具独立目录，提供**单文件即载即用**的 `.il` 成品脚本（源码与说明一并收录，方便按需取用或顺手魔改）。
+> A cozy stash of Cadence Virtuoso SKILL plugins to tame clunky UIs, dodge tedious popups, and make daily IC work a whole lot comfier ✨
+
+Each tool lives in its own directory and ships as a **single drop-in `.il` file** (readable source & build scripts included for easy hacking).
 
 ---
 
-## Skills 目录
+## Skills Index
 
-| 工具 | 分类 | 单文件入口 | 用途简介 | 验证版本 |
+| Tool | Category | Single-File Entry | Summary | Tested On |
 |---|---|---|---|---|
-| **[VPWL Visual Editor](skills/vpwl_visual_editor/README.md)** | Schematic / Stimulus | [`vpwl_visual_editor.il`](skills/vpwl_visual_editor/vpwl_visual_editor.il) | `analogLib/vpwl` 可视化波形编辑器：画布点击/拖拽编辑自动维护 `tvpairs`、内置 7 类模拟 IC 参数化预设、单调性校验与自动顺延、与原生 Raw CDF 同位置双向切换。 | IC25.1 |
+| **[VPWL Visual Editor](skills/vpwl_visual_editor/README.md)** | Schematic / Stimulus | [`vpwl_visual_editor.il`](skills/vpwl_visual_editor/vpwl_visual_editor.il) | Interactive visual waveform editor for `analogLib/vpwl`: click/drag editing with auto `tvpairs`, 7 parametric Analog-IC presets, monotonicity checks & auto-ripple shift, and seamless same-position switching with native Raw CDF. | IC25.1 |
 
 ---
 
-## 快速使用
+## Quick Start
 
-### 方式一：按需加载单个工具（推荐）
-在 Virtuoso CIW 或 `~/.cdsinit` 中直接加载对应 `.il` 文件：
+### Option 1: Load a single skill (recommended)
+Load any standalone `.il` file directly in Virtuoso CIW or `~/.cdsinit`:
 ```lisp
 load("/path/to/AwesomeVirtuosoSkills/skills/vpwl_visual_editor/vpwl_visual_editor.il")
 ```
 
-### 方式二：统一加载全部已启用工具
-编辑根目录 [`loader.il`](loader.il) 中的 `enabledSkills` 列表，然后在 CIW 或 `~/.cdsinit` 中执行一行：
+### Option 2: Load all enabled skills at once
+Edit `enabledSkills` in [`loader.il`](loader.il), then add one line in CIW or `~/.cdsinit`:
 ```lisp
 load("/path/to/AwesomeVirtuosoSkills/loader.il")
 ```
 
 ---
 
-## 工具预览
+## Showcase
 
-### 1. VPWL Visual Editor（`analogLib/vpwl` 可视化波形编辑器）
+### 1. VPWL Visual Editor (Interactive `analogLib/vpwl` Waveform Designer)
 
-> 详情与完整快捷键说明见 [`skills/vpwl_visual_editor/README.md`](skills/vpwl_visual_editor/README.md)
+> Full guide, shortcuts & preset specs: [`skills/vpwl_visual_editor/README.md`](skills/vpwl_visual_editor/README.md)
 
-- 选中原理图中的 `analogLib/vpwl` 按 **`q`** 直接弹出可视化编辑窗口（其他器件不受影响，保留 Calibre 等现有菜单）。
-- 支持画布直接加点/拖拽/删点、横竖坐标轴 `Ctrl + 滚轮` 独立缩放、时间超限自动顺延与乱序红线拦截、符号变量（`vdd`、`t_rise`）原样保留。
-- 内置 **7 类实用模拟/数模混合 IC 参数化预设**（`XO Startup` 晶振起振、`Power-On / Brown-Out`、`Damped Ringing`、`Staircase`、`Bitstream`、`Freq Chirp`、`Dither TPDF/Uniform/LFSR`），每类均带实时可调参数栏。
-- 支持与原生 `Edit Object Properties`（Raw CDF）**同位置双向自动 Apply 切换**，自动适配 IC25.1 暗色/亮色主题，兼容原生 X11（RDP/VNC/Xorg）与 Xwayland。
+- Select an `analogLib/vpwl` instance and press **`q`** to launch the visual editor (all other cells keep stock `Edit Object Properties`; existing menus like Calibre stay untouched).
+- Click to add, drag at 60 fps, delete with right-click/`Del`, zoom X/Y independently via axis **`Ctrl + Scroll`**, auto-ripple subsequent timestamps on overflow, catch non-monotonic errors before applying, and preserve symbolic design variables (`vdd`, `t_rise`) verbatim.
+- Includes **7 practical parametric Analog/Mixed-Signal presets** with live contextual modifier bars (`XO Startup`, `Power-On / Brown-Out`, `Damped Ringing`, `Staircase`, `Bitstream`, `Freq Chirp`, `Dither TPDF/Uniform/LFSR`).
+- Bidirectional **Apply & Switch** with Virtuoso's stock `Edit Object Properties` at the **exact same screen position** (zero drift across native X11 / RDP / VNC and Xwayland), plus automatic IC25.1 Dark / Light theme matching.
 
-| 暗色模式：紧凑画布 + 晶振起振参数化预设 | 亮色模式：展开点表 + Spectre 叠加曲线 + 符号变量 |
+| Dark Mode: Compact Canvas + Live `XO Startup` Modifiers | Light Mode: Expanded Table + Spectre Overlays + Variables |
 | :---: | :---: |
 | ![VPWL Visual Editor Dark](skills/vpwl_visual_editor/assets/xo_startup_dark.png) | ![VPWL Visual Editor Light](skills/vpwl_visual_editor/assets/overlays_light.png) |
 
 ---
 
-## 仓库结构约定
+## Repository Convention
 
-后续新增工具统一遵循如下目录结构，保持仓库整洁、可扩展：
+New skills follow a consistent per-tool directory layout:
 
 ```text
 AwesomeVirtuosoSkills/
-├── README.md                        # 总览索引与预览
-├── loader.il                        # 统一加载入口（按列表加载 skills/ 下工具）
+├── README.md                        # English overview & index
+├── README.zh-CN.md                  # Chinese overview & index
+├── loader.il                        # Optional unified loader for enabled skills
 └── skills/
     └── <skill_name>/
-        ├── README.md                # 工具用途、用法、快捷键、依赖与截图
-        ├── <skill_name>.il          # 可直接 load() 的独立成品 SKILL 文件
-        ├── assets/                  # 1–2 张核心界面截图
-        └── src/                     # （可选）拆分源码与打包脚本
+        ├── README.md                # English tool docs
+        ├── README.zh-CN.md          # Chinese tool docs
+        ├── <skill_name>.il          # Standalone single-file SKILL deliverable
+        ├── assets/                  # 1–2 showcase screenshots
+        └── src/                     # (Optional) modular source & bundler
 ```
