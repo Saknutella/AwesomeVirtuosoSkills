@@ -8,15 +8,29 @@
 
 ## Skills
 
-| Skill | Summary | Preview |
-|---|---|---|
-| **[VPWL Visual Editor](skills/vpwl_visual_editor/README.md)**<br>`Schematic` · `IC25.1`<br>[`vpwl_visual_editor.il`](skills/vpwl_visual_editor/vpwl_visual_editor.il) | Interactive visual waveform editor for `analogLib/vpwl` — click/drag curves with auto `tvpairs`, parametric analog presets, and seamless Raw CDF switching. | [<img src="skills/vpwl_visual_editor/assets/xo_startup_dark.png" width="320" alt="VPWL Visual Editor">](skills/vpwl_visual_editor/README.md) |
+### Schematic
+
+<details>
+<summary><strong>VPWL Visual Editor</strong> — Visual waveform editor for <code>analogLib/vpwl</code> (<code>IC25.1</code>)</summary>
+
+<br>
+
+Interactive visual waveform editor for `analogLib/vpwl` — click/drag curves with auto `tvpairs`, parametric analog presets, and seamless same-position Raw CDF switching.
+
+- **Docs & Shortcuts:** [README](skills/vpwl_visual_editor/README.md)
+- **Single-file SKILL:** [`vpwl_visual_editor.il`](skills/vpwl_visual_editor/vpwl_visual_editor.il)
+
+<p>
+  <img src="skills/vpwl_visual_editor/assets/xo_startup_dark.png" width="600" alt="VPWL Visual Editor">
+</p>
+
+</details>
 
 ---
 
 ## Quick Start
 
-Load any standalone `.il` directly in Virtuoso CIW or `~/.cdsinit`, or load everything enabled in [`loader.il`](loader.il):
+Load any standalone `.il` directly in Virtuoso CIW or `~/.cdsinit`, or load all enabled plugins via [`loader.il`](loader.il):
 ```lisp
 load("/path/to/AwesomeVirtuosoSkills/loader.il")
 ```
