@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Cadence Virtuoso IC25.1 — Minimalist Visual VPWL Editor (GTK3 + Cairo)."""
-import argparse, codecs, errno, json, math, os, random, re, sys
+"""Cadence Virtuoso IC25.1 — Minimalist Visual VPWL / VPWLF Editor (GTK3 + Cairo)."""
+import argparse, codecs, errno, json, math, os, random, re, sys, tempfile
 import cairo, gi
 
 for _m, _v in (("Gtk", "3.0"), ("Gdk", "3.0"), ("Pango", "1.0"), ("PangoCairo", "1.0")):
@@ -20,56 +20,74 @@ MODS = (
 MOD_SPECS = {
     "td": ("td", "t", None,
            "Delay Time (td)",
-           "Spectre delay: t_eff = td + t * stretch\nDefault: unset (0 s) \u00b7 Units: time (s)\nShifts the entire PWL waveform in time (negative values advance it). Syncs the IC25.1 'delay' prop via _spectreUpdateDelayTime('td)."),
+           "Shifts the entire waveform in time (positive delays it, negative advances it).\nFormula: effective time = td + time \u00d7 stretch\nDefault: 0 s \u00b7 Units: time (e.g. 10n, 1u)"),
     "vo": ("vo", "v", None,
            "Offset Voltage (vo)",
-           "Spectre offset: V_eff = vo + V_scaled\nDefault: unset (0 V) \u00b7 Units: voltage (V)\nAdds a constant DC voltage offset to every PWL sample after RMS/scale."),
+           "Adds a constant voltage offset to every point (applied after RMS and Scale).\nDefault: 0 V \u00b7 Units: voltage (e.g. 0.5, -200m)"),
     "scale": ("scale", "g", None,
               "Voltage Scale Factor (scale)",
-              "Spectre scale: V_eff = vo + V * scale\nDefault: unset (1) \u00b7 Dimensionless (no units)\nMultiplies PWL voltage amplitude. Negative values invert the waveform."),
+              "Multiplies all waveform voltages by this factor (negative values invert it).\nDefault: 1 \u00b7 Plain number (no unit letters like V or s)"),
     "stretch": ("stretch", "g", None,
                 "Time Scale Factor (stretch)",
-                "Spectre stretch: t_eff = td + t * stretch\nDefault: unset (1, must be > 0) \u00b7 Dimensionless\nScales all PWL timestamps (plus pwlperiod and twidth) horizontally."),
+                "Stretches or compresses all timestamps horizontally (also scales Period and Wrap Width).\nDefault: 1 \u00b7 Plain number > 0 (e.g. 2 doubles duration, 0.5 halves it)"),
     "pwlperiod": ("period", "t", None,
-                  "PWL Repeat Period (pwlperiod)",
-                  "Spectre pwlperiod: repeats every T = pwlperiod * stretch\nDefault: unset (single-shot) \u00b7 Units: time (> 0)\nHolds last value until (T - twidth), then wraps linearly over twidth back to V(t1)."),
+                  "Repeat Period (pwlperiod)",
+                  "Repeats the waveform every period (scaled by stretch).\nDefault: off (runs once) \u00b7 Units: time > 0 (e.g. 100n)\nHolds the last voltage until just before the repeat, then ramps linearly back to the first point over twidth."),
     "twidth": ("twidth", "t", None,
-               "Periodic Wrap Width (twidth)",
-               "Spectre twidth: periodic wrap-around ramp duration\nDefault: pwlperiod / 1000 \u00b7 Units: time (0 <= twidth < pwlperiod)\nLinearly transitions from V(T - twidth) back to V(t1) before each repeat."),
+               "Transition Width (twidth)",
+               "Linear ramp duration when wrapping from the end of one period back to the start of the next.\nDefault: Period / 1000 \u00b7 Units: time (0 or greater, and smaller than Period)"),
     "edgetype": ("edge", "c", (("", "default"), ("linear", "linear"), ("halfsine", "halfsine")),
                  "Edge Shape (edgetype)",
-                 "Spectre edgetype: segment interpolation mode\nDefault: unset (linear) \u00b7 Choices: default, linear, halfsine\n\u2022 linear: straight PWL segments\n\u2022 halfsine: smooth \u00bd-cosine S-curve transitions (ideal for XO, LC ringing, chirps)."),
+                 "How points are connected between samples.\nDefault: linear \u00b7 Choices: default, linear, halfsine\n\u2022 linear: straight lines between points\n\u2022 halfsine: smooth S-curve transitions (ideal for XO, LC ringing, chirps)"),
     "vdc": ("vdc", "v", None,
             "DC Operating Voltage (vdc)",
-            "Spectre dc: operating-point / DC analysis voltage\nDefault: unset (uses V(t=0)) \u00b7 Units: voltage (V)\nOverrides DC analysis only; does NOT offset transient PWL. Setting '0' explicitly forces 0 V DC."),
+            "Voltage used for DC operating-point analysis only (does not shift the transient waveform).\nDefault: uses voltage at t = 0 \u00b7 Units: voltage (e.g. 0.9, 0)"),
     "abstime": ("abstime", "c", (("", "default"), ("1", "1 (Abs)"), ("0", "0 (\u0394t)")),
-                "Timestamp Mode (abstime)",
-                "Spectre abstime: absolute vs relative timestamps\nDefault: unset (1: Absolute) \u00b7 Choices: default, 1 (Abs), 0 (Rel \u0394t)\n\u2022 1: t_k are monotonic absolute times (t_k >= t_{k-1})\n\u2022 0: t_k are non-negative \u0394t increments (t_cum[k] = t_cum[k-1] + \u0394t_k)."),
+                "Time Mode (abstime)",
+                "Controls whether each point's time is measured from t = 0 or as a step from the previous point.\nDefault: 1 (Absolute)\n\u2022 1 (Abs): each time is measured from t = 0 and must stay increasing\n\u2022 0 (\u0394t): each time is the step duration after the previous point"),
     "rms": ("rms", "v", None,
             "Target RMS Voltage (rms)",
-            "Spectre rms: target RMS over active span [t_first, t_last]\nDefault: unset (no rescaling) \u00b7 Units: voltage (>= 0)\nRescales PWL waveform amplitude so its RMS equals rms (excluding post-t_last flat hold)."),
+            "Rescales waveform amplitude so its RMS value between the first and last point matches this target.\nDefault: off (no rescaling) \u00b7 Units: voltage (0 or greater, e.g. 500m)"),
     "fundname": ("fund", "raw", None,
-                 "Fundamental Freq Name (fundname)",
-                 "SpectreRF fundname: fundamental tone label for 1/pwlperiod\nDefault: unset \u00b7 Pure string (not numerically normalized)\nUsed in SpectreRF qpss / envlp analyses to name the periodic PWL fundamental (e.g. 'rf', 'lo')."),
+                 "Fundamental Tone Name (fundname)",
+                 "Optional tone name for the repeat frequency (1 / pwlperiod) in SpectreRF qpss or envlp analyses.\nDefault: unset \u00b7 Plain text label (e.g. rf, lo)"),
     "pwlfilter": ("filter", "c", (("", "default"), ("none", "none"), ("nrc", "nrc")),
                   "Cosine Filter (pwlfilter)",
-                  "SpectreRF pwlfilter: RF/FastEnvlp baseband PWL filter\nDefault: unset (none) \u00b7 Choices: default, none, nrc\n\u2022 nrc: Normal Raised Cosine interpolation for evenly-spaced baseband samples (enables rolloff & bw)."),
+                  "Baseband interpolation filter for SpectreRF / FastEnvlp simulations.\nDefault: none \u00b7 Choices: default, none, nrc\n\u2022 nrc: Raised-Cosine filter for evenly spaced samples (reveals Rolloff and Bandwidth)"),
     "rolloff": ("rolloff", "g", None,
                 "Raised-Cosine Rolloff (rolloff)",
-                "SpectreRF rolloff: excess bandwidth factor \u03b1 (when pwlfilter=nrc)\nDefault: unset (Spectre default 0.2) \u00b7 Dimensionless [0..1]\nControls filter transition steepness (0 = ideal sinc, 1 = full raised cosine)."),
+                "Controls how sharp the raised-cosine filter transition is (used when filter = nrc).\nDefault: 0.2 \u00b7 Plain number between 0 and 1 (0 = sharpest sinc, 1 = gentlest cosine)"),
     "pwlbandwidth": ("bw", "f", None,
                      "Signal Bandwidth (pwlbandwidth)",
-                     "SpectreRF pwlbandwidth: input baseband bandwidth (when pwlfilter=nrc)\nDefault: unset \u00b7 Units: frequency (> 0, e.g. 100M, 20MHz)\nSamples should be evenly spaced at \u0394t = 1 / (2 * pwlbandwidth)."),
+                     "Input baseband bandwidth for the raised-cosine filter (used when filter = nrc).\nDefault: unset \u00b7 Units: frequency > 0 (e.g. 100M, 20MHz)\nFor best results, space samples evenly by 1 / (2 \u00d7 bandwidth)."),
 }
-SI_P = ("a", "f", "p", "n", "u", "m", "", "k", "M", "G", "T")
+MOD_NAMES = {
+    "td": ("Delay (td)", "10n"),
+    "vo": ("Offset (vo)", "0.5"),
+    "scale": ("Scale", "1.5"),
+    "stretch": ("Time Scale (stretch)", "2"),
+    "pwlperiod": ("Period (pwlperiod)", "100n"),
+    "twidth": ("Transition Width (twidth)", "5n"),
+    "edgetype": ("Edge Shape (edgetype)", "linear"),
+    "vdc": ("DC Voltage (vdc)", "0.9"),
+    "abstime": ("Time Mode (abstime)", "1"),
+    "rms": ("Target RMS (rms)", "0.5"),
+    "fundname": ("Tone Name (fundname)", "rf"),
+    "pwlfilter": ("Filter (pwlfilter)", "nrc"),
+    "rolloff": ("Rolloff", "0.2"),
+    "pwlbandwidth": ("Bandwidth (pwlbandwidth)", "100M"),
+}
+SI_P = ("a", "f", "p", "n", "u", "m", "", "k", "M", "G", "T", "P")
+SPECTRE_SI_OK = frozenset(("P", "T", "G", "M", "K", "k", "%", "c", "m", "u", "n", "p", "f", "a"))
+VPWLF_CAP = 5000
 SI_M = {
     "y": 1e-24, "z": 1e-21, "a": 1e-18, "f": 1e-15, "p": 1e-12, "n": 1e-9,
     "u": 1e-6, "\u00b5": 1e-6, "m": 1e-3, "c": 1e-2, "%": 1e-2,
-    "": 1.0, "k": 1e3, "K": 1e3, "M": 1e6, "meg": 1e6,
+    "": 1.0, "_": 1.0, "k": 1e3, "K": 1e3, "M": 1e6, "meg": 1e6,
     "G": 1e9, "T": 1e12, "P": 1e15, "E": 1e18, "Z": 1e21, "Y": 1e24,
 }
 UNITS = tuple((p + "s", SI_M[p]) for p in ("p", "n", "u", "m", ""))
-_NUM = re.compile(r"^\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*([Mm][Ee][Gg]|[yzafpnu\u00b5mc%kKMGTPZY]|E)?\s*([Ss][Ee][Cc]|[Ss]|[Vv]|[Hh][Zz])?\s*$")
+_NUM = re.compile(r"^\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*([Mm][Ee][Gg]|[yzafpnu\u00b5mc%kKMGTPZY_]|E)?\s*([Ss][Ee][Cc]|[Ss]|[Vv]|[Hh][Zz])?\s*$")
 _EXPR_OK = re.compile(r"^[A-Za-z0-9_.*+\-/() \t\"'\u00b5,?:><=!^%&|]+$")
 _QSTR = re.compile(r'"[^"]*"|\'[^\']*\'')
 _SCI = re.compile(r"(?<![A-Za-z0-9_.])(?:\d+(?:\.\d*)?|\.\d+)[eE][+-]?\d+(?![A-Za-z0-9_.])")
@@ -202,8 +220,321 @@ def norm_cdf(s, k="g"):
     m = _mnum(t, k)
     if not m:
         return t
-    p = "M" if m[1].lower() == "meg" else {"\u00b5": "u", "K": "k"}.get(m[1], m[1])
+    p = "M" if m[1].lower() == "meg" else {"\u00b5": "u", "K": "k", "_": ""}.get(m[1], m[1])
     return "0" if (not p and float(m[0]) == 0) else f"{m[0]}{p}"
+
+
+def _fmt_sci(v, prec=12):
+    if not math.isfinite(v) or v == 0.0:
+        return "0"
+    s = f"{v:.{prec}g}"
+    s = re.sub(r"[eE]\+0*(\d+)", r"e\1", s)
+    s = re.sub(r"[eE]-0*(\d+)", r"e-\1", s)
+    return "0" if s == "-0" else s
+
+
+def norm_pwl_val(s, k="g"):
+    """Normalize a value for Spectre 25.1 .pwl files: bare legal SI {a..P,%,c,k,K} or scientific, zero unit letters."""
+    t = "" if s is None else str(s).strip()
+    if not t:
+        return ""
+    m = _mnum(t, k)
+    if not m:
+        return t
+    n, p = m
+    if p.lower() == "meg":
+        p = "M"
+    elif p == "\u00b5":
+        p = "u"
+    elif p == "K":
+        p = "k"
+    elif p == "_":
+        p = ""
+    if p and p not in SPECTRE_SI_OK:
+        return _fmt_sci(float(n) * SI_M[p])
+    fv = float(n)
+    if fv == 0.0:
+        return "0"
+    if not p and ("e" in n or "E" in n):
+        return _fmt_sci(fv)
+    return f"{n}{p}"
+
+
+def resolve_pwl_path(file_name, cwd=""):
+    """Expand ~ and $VAR / ${VAR}, then resolve relative paths against cwd."""
+    raw = "" if file_name is None else str(file_name).strip()
+    if not raw:
+        return ""
+    exp = os.path.expandvars(os.path.expanduser(raw))
+    if os.path.isabs(exp):
+        return os.path.normpath(exp)
+    base = cwd.strip() if isinstance(cwd, str) and cwd.strip() else os.getcwd()
+    return os.path.normpath(os.path.join(base, exp))
+
+
+class PwlFileError(ValueError):
+    def __init__(self, msg, kind="parse"):
+        super().__init__(msg)
+        self.kind = kind
+
+
+_PWL_BIN_OPS = frozenset(("+", "-", "*", "/", "^", "?", ":", "==", "!=", "<=", ">=", "<", ">", "&&", "||", "%"))
+_PWL_END_OP = re.compile(r"[+\-*/^?:=<>|&,]$")
+_PWL_HDR_TIME = re.compile(r"(?<![A-Za-z0-9_])time(?![A-Za-z0-9_])", re.I)
+
+
+def _strip_inline_hash(line):
+    in_q = None
+    for idx, ch in enumerate(line):
+        if in_q:
+            if ch == in_q:
+                in_q = None
+        elif ch in ('"', "'"):
+            in_q = ch
+        elif ch == "#":
+            return line[:idx]
+    return line
+
+
+def _has_illegal_inline_comment(line):
+    in_q = None
+    n = len(line)
+    for idx, ch in enumerate(line):
+        if in_q:
+            if ch == in_q:
+                in_q = None
+        elif ch in ('"', "'"):
+            in_q = ch
+        elif ch == ";":
+            return ";"
+        elif ch == "/" and idx + 1 < n and line[idx + 1] == "/":
+            return "//"
+    return None
+
+
+def _split_top_commas(line):
+    parts, buf, depth, in_q = [], [], 0, None
+    for ch in line:
+        if in_q:
+            buf.append(ch)
+            if ch == in_q:
+                in_q = None
+        elif ch in ('"', "'"):
+            in_q = ch
+            buf.append(ch)
+        elif ch == "(":
+            depth += 1
+            buf.append(ch)
+        elif ch == ")":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif ch == "," and depth == 0:
+            parts.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(ch)
+    parts.append("".join(buf).strip())
+    return parts
+
+
+def _tokenize_pwl_ws(line):
+    toks, buf, depth, in_q = [], [], 0, None
+    for ch in line:
+        if in_q:
+            buf.append(ch)
+            if ch == in_q:
+                in_q = None
+        elif ch in ('"', "'"):
+            in_q = ch
+            buf.append(ch)
+        elif ch == "(":
+            depth += 1
+            buf.append(ch)
+        elif ch == ")":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif ch.isspace() and depth == 0:
+            if buf:
+                toks.append("".join(buf))
+                buf = []
+        else:
+            buf.append(ch)
+    if buf:
+        toks.append("".join(buf))
+    return toks
+
+
+def _split_pwl_line(line, lineno):
+    bad_c = _has_illegal_inline_comment(line)
+    if bad_c:
+        raise PwlFileError(f"Line {lineno} has an inline '{bad_c}' comment \u2014 Spectre .pwl only allows '#' inline", kind="parse")
+    cparts = _split_top_commas(line)
+    if len(cparts) > 1:
+        if len(cparts) != 2 or not cparts[0] or not cparts[1]:
+            raise PwlFileError(f"Line {lineno} has {len(cparts)} comma values \u2014 put one 'time, voltage' pair per line", kind="parse")
+        return cparts[0], cparts[1]
+    toks = _tokenize_pwl_ws(line)
+    if len(toks) == 2:
+        return toks[0], toks[1]
+    if len(toks) < 2:
+        raise PwlFileError(f"Line {lineno} is incomplete ('{line}') \u2014 enter a time and a voltage", kind="parse")
+    chunks = []
+    for tok in toks:
+        if not chunks:
+            chunks.append(tok)
+        elif tok in _PWL_BIN_OPS or _PWL_END_OP.search(chunks[-1]) or (len(tok) > 1 and tok[0] in "*/^?:=<>&|"):
+            chunks[-1] = f"{chunks[-1]} {tok}"
+        else:
+            chunks.append(tok)
+    if len(chunks) != 2:
+        raise PwlFileError(f"Line {lineno} has {len(chunks)} values \u2014 put one 'time voltage' pair per line", kind="parse")
+    return chunks[0], chunks[1]
+
+
+def read_pwl_file(path, max_pts=VPWLF_CAP):
+    """Parse a Spectre 25.1-compliant .pwl file. Returns (points, meta_dict) or raises PwlFileError."""
+    if not path:
+        raise PwlFileError("Enter a PWL file path first, or click Browse...", kind="missing")
+    if not os.path.isfile(path):
+        raise PwlFileError(f"File not found: '{os.path.basename(path) or path}' \u2014 check path or click Browse", kind="missing")
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except OSError as exc:
+        raise PwlFileError(f"Could not read '{os.path.basename(path) or path}': {exc.strerror or exc}", kind="io")
+    lines = text.splitlines()
+    for raw in lines:
+        s0 = raw.lstrip("\ufeff").strip()
+        if not s0:
+            continue
+        if s0.lower().startswith(";version"):
+            raise PwlFileError("This is a ViVA .vcsv file \u2014 edit in Raw CDF, or Browse for a .pwl file", kind="vcsv")
+        break
+    pts, skipped_hdr, total_pairs = [], False, 0
+    cap = VPWLF_CAP if (max_pts is None or int(max_pts) <= 0) else int(max_pts)
+    for lineno, raw in enumerate(lines, 1):
+        s = (raw.lstrip("\ufeff") if lineno == 1 else raw).strip()
+        if not s:
+            continue
+        if s.startswith((";", "*", "//", "#")):
+            continue
+        s = _strip_inline_hash(s).strip()
+        if not s:
+            continue
+        if not pts and not skipped_hdr and _PWL_HDR_TIME.search(s):
+            ftok = re.split(r"[\s,]+", s, 1)[0]
+            if parse_eng(ftok, "t") is None:
+                skipped_hdr = True
+                continue
+        ts, vs = _split_pwl_line(s, lineno)
+        if not valid_cdf_val(ts, "t"):
+            raise PwlFileError(f"Line {lineno}: {_explain_val_err(ts, 't', 'time')}", kind="parse")
+        if not valid_cdf_val(vs, "v"):
+            raise PwlFileError(f"Line {lineno}: {_explain_val_err(vs, 'v', 'voltage')}", kind="parse")
+        total_pairs += 1
+        if len(pts) < cap:
+            pts.append(mk_pt(ts, vs))
+    return pts, {"skipped_header": skipped_hdr, "total_pairs": total_pairs, "truncated": total_pairs > len(pts)}
+
+
+def write_pwl_file(path, pts):
+    """Atomically write strictly 1-pair/line Spectre 25.1-valid .pwl file (creates parent dir if needed)."""
+    if not path:
+        raise PwlFileError("Enter a PWL file path before saving", kind="io")
+    abs_path = os.path.abspath(path)
+    parent = os.path.dirname(abs_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    out_lines = []
+    for p in pts:
+        ts = norm_pwl_val(p["t"], "t")
+        vs = norm_pwl_val(p["v"], "v") or "0"
+        sep = ", " if (any(c.isspace() for c in ts) or any(c.isspace() for c in vs)) else " "
+        out_lines.append(f"{ts}{sep}{vs}\n")
+    content = "".join(out_lines)
+    tmp_path = None
+    try:
+        fd, tmp_path = tempfile.mkstemp(prefix=".vpwlf_tmp_", suffix=".pwl", dir=parent or ".")
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            f.write(content)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
+        os.replace(tmp_path, abs_path)
+        tmp_path = None
+    except OSError as exc:
+        raise PwlFileError(f"Could not save '{os.path.basename(abs_path) or abs_path}': {exc.strerror or exc}", kind="io")
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+    return len(out_lines)
+
+
+def _atomic_write_bytes(path, data):
+    abs_path = os.path.abspath(path)
+    parent = os.path.dirname(abs_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp_path = None
+    try:
+        fd, tmp_path = tempfile.mkstemp(prefix=".vpwlf_rb_", dir=parent or ".")
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
+        os.replace(tmp_path, abs_path)
+        tmp_path = None
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def _explain_val_err(raw, k="g", label="value", ex=None):
+    """Return a plain-English explanation for an invalid numeric/unit/expression value."""
+    t = "" if raw is None else str(raw).strip()
+    if not t:
+        if k == "t":
+            return f"Enter a {label} like {ex or '10n'} or a variable"
+        if k == "v":
+            return f"Enter a {label} like {ex or '1.8'} or a variable"
+        if k == "f":
+            return f"Enter a {label} like {ex or '100M'} or a variable"
+        return f"Enter a {label} like {ex or '1'}"
+    if k == "raw":
+        return f"{label} cannot contain control characters"
+    m = _NUM.match(t)
+    if m:
+        n_part, p_part, u_part = m.group(1), m.group(2) or "", m.group(3) or ""
+        if p_part and ("e" in n_part or "E" in n_part):
+            return f"Invalid {label} '{t}' \u2014 don't mix 'e' notation with SI suffix '{p_part}'"
+        if u_part:
+            if k == "g":
+                return f"Unit letters like '{u_part}' aren't allowed in {label} (use a plain number like {ex or '1.5'})"
+            ul = u_part.lower()
+            if k == "t" and ul in ("v", "hz"):
+                return f"Unit '{u_part}' isn't valid for {label} \u2014 use a time like {ex or '10n'} or 1.5u"
+            if k == "v" and ul in ("s", "sec", "hz"):
+                return f"Unit '{u_part}' isn't valid for {label} \u2014 use a voltage like {ex or '1.8'} or -500m"
+            if k == "f" and ul in ("s", "sec", "v"):
+                return f"Unit '{u_part}' isn't valid for {label} \u2014 use a frequency like {ex or '100M'}"
+    if k == "t":
+        return f"Invalid {label} '{t}' \u2014 use SI units like {ex or '10n'}, 1.5u, or a variable"
+    if k == "v":
+        return f"Invalid {label} '{t}' \u2014 use {ex or '1.8'}, -500m, or a variable like vdd"
+    if k == "f":
+        return f"Invalid {label} '{t}' \u2014 use {ex or '100M'}, 20MHz, or a variable"
+    return f"Invalid {label} '{t}' \u2014 use a plain number like {ex or '1.5'} or a variable"
 
 
 def valid_cdf_val(s, k="g", allow_empty=False):
@@ -239,16 +570,18 @@ def valid_cdf_val(s, k="g", allow_empty=False):
 
 
 def fmt_eng(v, u="", pref=None, step=None, prec=4):
-    if not math.isfinite(v) or abs(v) < (max(abs(step) * 1e-6, 1e-24) if step else 1e-24):
+    if not math.isfinite(v) or abs(v) < (max(abs(step) * 1e-6, 1e-24) if step else 1e-30):
         return f"0{u}" if (u and (step is None or u == "V")) else "0"
     av = abs(v)
-    i = max(0, min(10, (int(round(math.log10(pref) / 3)) if pref and 0.05 <= av / pref < 5000 else math.floor(math.log10(av * (1 + 1e-9)) / 3)) + 6))
+    if step is None and (av < 1e-18 or av >= 1e18):
+        return f"{_fmt_sci(v, prec)}{u}"
+    i = max(0, min(len(SI_P) - 1, (int(round(math.log10(pref) / 3)) if pref and 0.05 <= av / pref < 5000 else math.floor(math.log10(av * (1 + 1e-9)) / 3)) + 6))
     sc = 10.0 ** ((i - 6) * 3)
     if step is not None:
         ss = abs(step) / sc
         t = f"{v / sc:.{0 if ss >= 1 else 1 if ss >= 0.1 else 2 if ss >= 0.01 else 3}f}"
     else:
-        if i < 10 and float(f"{av / sc:.{prec}g}") >= 1000.0:
+        if i < len(SI_P) - 1 and float(f"{av / sc:.{prec}g}") >= 1000.0:
             i += 1
             sc *= 1000.0
         t = f"{v / sc:.{prec}g}"
@@ -282,6 +615,14 @@ def sexpr(cmd, pts=None, mods=None, pos=None):
     return f'("{_esc(cmd)}" ({ps}) ({ms}))'
 
 
+def sexpr_file(cmd, file_name, file_as_var, mods, pos=None):
+    fv = "t" if file_as_var else "nil"
+    ms = " ".join(f'("{k}" "{_esc(mods.get(k, ""))}")' for k in MODS)
+    if pos is not None and len(pos) >= 2:
+        return f'("{_esc(cmd)}" "{_esc(file_name)}" {fv} ({ms}) ({int(round(pos[0]))} {int(round(pos[1]))}))'
+    return f'("{_esc(cmd)}" "{_esc(file_name)}" {fv} ({ms}))'
+
+
 def mk_pt(ts, vs, tn=None, vn=None):
     return {"t": "" if ts is None else str(ts), "v": "0" if vs is None else str(vs),
             "tNum": float(tn) if isinstance(tn, (int, float)) else parse_eng(ts, "t"),
@@ -301,57 +642,57 @@ class PresetError(ValueError):
 PRESET_DEFS = (
     ("xo", "XO Startup (Growing Sine)", "XO Startup", "halfsine", (
         ("freq", "Freq", "24M", "freq", 7, "Oscillation frequency (e.g. 32.768k, 24M, 100M)"),
-        ("cycles", "Cycles", "12", "int", 3, "Oscillation cycles (3..24)"),
-        ("v0", "V0", "30m", "volt", 5, "Initial seed amplitude (>= 0)"),
-        ("vmax", "Vmax", "900m", "volt", 5, "Steady-state amplitude (> 0)"),
-        ("slope", "Slope", "2.5", "float", 4, "Envelope growth steepness (0.5..8.0)"),
+        ("cycles", "Cycles", "12", "int", 3, "Number of cycles (3 to 24 in vpwl; use vpwlf for more)"),
+        ("v0", "V0", "30m", "volt", 5, "Starting amplitude (0 or greater, e.g. 30m)"),
+        ("vmax", "Vmax", "900m", "volt", 5, "Steady-state peak amplitude (greater than 0, e.g. 900m)"),
+        ("slope", "Slope", "2.5", "float", 4, "Startup steepness (between 0.5 and 8; higher ramps faster)"),
         ("dc", "DC", "0", "volt", 5, "DC bias voltage"),
     )),
     ("por", "Power-On / Brown-Out", "POR/Brown-Out", "", (
         ("vdd", "VDD", "1.8", "volt", 5, "Nominal supply voltage"),
-        ("tramp", "Tramp", "10u", "time", 5, "Power-on ramp time"),
-        ("thold", "Thold", "20u", "time", 5, "Steady VDD hold time"),
+        ("tramp", "Tramp", "10u", "time", 5, "Power-on ramp time (0 or greater)"),
+        ("thold", "Thold", "20u", "time", 5, "Steady VDD hold time (0 or greater)"),
         ("dipv", "DipV", "0.8", "volt", 5, "Brown-out dip voltage"),
-        ("tdip", "Tdip", "5u", "time", 5, "Brown-out dip duration"),
-        ("tedge", "Tedge", "500n", "time", 5, "Brown-out fall/recovery edge time"),
+        ("tdip", "Tdip", "5u", "time", 5, "Brown-out dip duration (0 or greater)"),
+        ("tedge", "Tedge", "500n", "time", 5, "Brown-out fall/recovery edge time (0 or greater)"),
     )),
     ("ring", "Damped Ringing (LC)", "Damped Ringing", "halfsine", (
         ("freq", "Freq", "200M", "freq", 5, "Ringing frequency (e.g. 200M)"),
         ("vbase", "Vbase", "1.8", "volt", 5, "Baseline voltage"),
-        ("vpk", "Vpk", "400m", "volt", 5, "Initial peak bounce (negative for droop)"),
-        ("damp", "Damp", "0.35", "float", 4, "Per-cycle decay rate (0.05..2.0)"),
-        ("cycles", "Cycles", "8", "int", 3, "Ringing cycles (2..20)"),
-        ("t0", "T0", "5n", "time", 5, "Trigger delay time (>= 0)"),
+        ("vpk", "Vpk", "400m", "volt", 5, "Initial peak bounce (negative for droop; cannot be 0)"),
+        ("damp", "Damp", "0.35", "float", 4, "Per-cycle decay rate (between 0.05 and 2; higher damps faster)"),
+        ("cycles", "Cycles", "8", "int", 3, "Number of ringing cycles (2 to 20 in vpwl; use vpwlf for more)"),
+        ("t0", "T0", "5n", "time", 5, "Delay before ringing starts (0 or greater, e.g. 5n)"),
     )),
     ("stair", "Staircase (Sweep / Hysteresis)", "Staircase", "", (
         ("v0", "V0", "0", "volt", 5, "Start voltage"),
         ("v1", "V1", "1.8", "volt", 5, "End voltage"),
-        ("steps", "Steps", "6", "int", 3, "Voltage levels (2..20, auto-capped <=50 pts)"),
-        ("tstep", "Tstep", "10n", "time", 5, "Step period (> 0)"),
-        ("trise", "Trise", "200p", "time", 5, "Transition edge time (< Tstep)"),
-        ("mode", "Mode", "Up-Down", "choice", ("Up", "Up-Down"), "Sweep direction"),
+        ("steps", "Steps", "6", "int", 3, "Number of voltage levels (2 to 20 in vpwl, auto-capped at 50 pts)"),
+        ("tstep", "Tstep", "10n", "time", 5, "Duration of each step (greater than 0, e.g. 10n)"),
+        ("trise", "Trise", "200p", "time", 5, "Edge time between steps (0 or greater, smaller than Tstep)"),
+        ("mode", "Mode", "Up-Down", "choice", ("Up", "Up-Down"), "Sweep direction (Up or Up-Down)"),
     )),
     ("bits", "Bitstream (Digital Pattern)", "Bitstream", "", (
-        ("bits", "Bits", "01011010", "bits", 12, "Binary word of 0/1 (coalesces equal runs)"),
+        ("bits", "Bits", "01011010", "bits", 12, "Sequence of 0s and 1s (spaces or underscores allowed)"),
         ("vlo", "Vlo", "0", "volt", 5, "Logic-0 voltage"),
         ("vhi", "Vhi", "1.8", "volt", 5, "Logic-1 voltage"),
-        ("tbit", "Tbit", "10n", "time", 5, "Bit period (> 0)"),
-        ("tedge", "Tedge", "200p", "time", 5, "Rise/fall edge time (< Tbit)"),
+        ("tbit", "Tbit", "10n", "time", 5, "Duration of one bit (greater than 0, e.g. 10n)"),
+        ("tedge", "Tedge", "200p", "time", 5, "Rise/fall edge time (0 or greater, smaller than Tbit)"),
     )),
     ("chirp", "Freq Chirp (Sine Sweep)", "Freq Chirp", "halfsine", (
-        ("f0", "F0", "20M", "freq", 5, "Start frequency (> 0)"),
-        ("f1", "F1", "120M", "freq", 5, "End frequency (> 0)"),
-        ("amp", "Amp", "500m", "volt", 5, "Peak amplitude (> 0)"),
+        ("f0", "F0", "20M", "freq", 5, "Start frequency (greater than 0, e.g. 20M)"),
+        ("f1", "F1", "120M", "freq", 5, "End frequency (greater than 0, e.g. 120M)"),
+        ("amp", "Amp", "500m", "volt", 5, "Peak swing amplitude (greater than 0, e.g. 500m)"),
         ("dc", "DC", "0", "volt", 5, "DC bias voltage"),
-        ("cycles", "Cycles", "12", "int", 3, "Swept cycles (3..22)"),
+        ("cycles", "Cycles", "12", "int", 3, "Number of swept cycles (3 to 22 in vpwl; use vpwlf for more)"),
     )),
     ("dither", "Dither (TPDF / LFSR)", "Dither", "", (
         ("dc", "DC", "0", "volt", 5, "Baseline DC voltage"),
-        ("amp", "Amp", "50m", "volt", 5, "Peak +/-dither amplitude (> 0)"),
-        ("tstep", "Tstep", "10n", "time", 5, "Dither clock period (> 0)"),
-        ("n", "N", "18", "int", 3, "Clock steps (4..24 TPDF/Uniform, up to 40 LFSR)"),
-        ("seed", "Seed", "1", "int", 4, "Deterministic seed (0..999999)"),
-        ("dtype", "Type", "TPDF", "choice", ("TPDF", "Uniform", "LFSR"), "Dither type: TPDF, Uniform, or LFSR"),
+        ("amp", "Amp", "50m", "volt", 5, "Peak \u00b1dither amplitude (greater than 0, e.g. 50m)"),
+        ("tstep", "Tstep", "10n", "time", 5, "Clock step duration (greater than 0, e.g. 10n)"),
+        ("n", "N", "18", "int", 3, "Number of clock steps (4 to 24 for TPDF/Uniform, up to 40 for LFSR)"),
+        ("seed", "Seed", "1", "int", 4, "Repeatable random seed (whole number from 0 to 999999)"),
+        ("dtype", "Type", "TPDF", "choice", ("TPDF", "Uniform", "LFSR"), "Dither pattern: TPDF, Uniform, or LFSR"),
     )),
 )
 PRESET_BY_KEY = {p[0]: {"key": p[0], "label": p[1], "short": p[2], "edgetype": p[3], "fields": p[4]} for p in PRESET_DEFS}
@@ -383,16 +724,16 @@ PRESET_HELP = {
         "Staircase (Sweep / Hysteresis)",
         "Edge mode: linear (default)\n"
         "Generates uniform voltage plateaus for transfer-curve or comparator hysteresis checks.\n"
-        "\u2022 V0 / V1 / Steps: start/end levels & step count (auto-capped \u226450 pts)\n"
-        "\u2022 Tstep / Trise: plateau period & edge time (< Tstep)\n"
+        "\u2022 V0 / V1 / Steps: start/end levels & step count (up to 50 points in vpwl; 5000 in vpwlf)\n"
+        "\u2022 Tstep / Trise: step duration & edge time (smaller than Tstep)\n"
         "\u2022 Mode: Up-only or symmetric Up-Down sweep",
     ),
     "bits": (
         "Bitstream (Digital Pattern)",
         "Edge mode: linear (default)\n"
-        "Converts a binary 0/1 sequence into logic transitions (coalesces equal-bit runs to fit 50 pairs).\n"
-        "\u2022 Bits: binary string (spaces/_ ignored)  \u00b7  Vlo / Vhi: logic levels\n"
-        "\u2022 Tbit / Tedge: bit period & rise/fall edge time (< Tbit)",
+        "Converts a binary 0/1 sequence into logic transitions (merges consecutive equal bits).\n"
+        "\u2022 Bits: sequence of 0s and 1s (spaces/_ ignored)  \u00b7  Vlo / Vhi: logic levels\n"
+        "\u2022 Tbit / Tedge: bit duration & edge time (smaller than Tbit)",
     ),
     "chirp": (
         "Freq Chirp (Log Sine Sweep)",
@@ -406,7 +747,7 @@ PRESET_HELP = {
         "Edge mode: linear (default)\n"
         "Generates deterministic zero-mean dither around DC for ADC/DAC linearity tests.\n"
         "\u2022 DC / Amp: baseline & peak \u00b1dither amplitude\n"
-        "\u2022 Tstep / N: clock period & step count  \u00b7  Seed: RNG/LFSR seed\n"
+        "\u2022 Tstep / N: clock period & step count  \u00b7  Seed: repeatable RNG/LFSR seed\n"
         "\u2022 Type: TPDF (triangular), Uniform, or 16-bit LFSR",
     ),
 }
@@ -421,11 +762,39 @@ def _pick_unit_idx(vals):
     return 1 if not nums else next((i for i, th in enumerate((1e-9, 1e-6, 1e-3, 1.0)) if max(nums) < th), 4)
 
 
-def _fmt_pairs(raw, max_p=50):
-    raw = [(max(0.0, float(t)), float(v)) for t, v in raw[:max_p]]
+def _fmt_strict_t(val, prev_t, pref=None):
+    """Format timestamp val so its parsed value is strictly > prev_t (Spectre CMI-2203 safe)."""
+    for pr in (5, 6, 7, 8, 10, 12):
+        ts = fmt_eng(val, pref=pref, prec=pr)
+        tn = parse_eng(ts, "t")
+        if tn is not None and (prev_t is None or tn > prev_t + ulp_eps(tn, prev_t)):
+            return ts, tn
+    ts = _fmt_sci(val, 12)
+    tn = parse_eng(ts, "t") or val
+    if prev_t is not None and tn <= prev_t + ulp_eps(tn, prev_t):
+        bumped = prev_t + max(1e-15, abs(prev_t) * 1e-6)
+        ts = _fmt_sci(bumped, 12)
+        tn = parse_eng(ts, "t") or bumped
+    return ts, tn
+
+
+def _fmt_pairs(raw, max_p=50, strict_mono=False):
+    cap = VPWLF_CAP if (max_p is None or int(max_p) <= 0) else max(2, min(VPWLF_CAP, int(max_p)))
+    raw = [(max(0.0, float(t)), float(v)) for t, v in raw[:cap]]
+    if not raw:
+        return []
+    span = (raw[-1][0] - raw[0][0]) if len(raw) >= 2 else (abs(raw[0][0]) or 1e-9)
+    if strict_mono and len(raw) >= 2:
+        adj = [raw[0]]
+        for t, v in raw[1:]:
+            pt = adj[-1][0]
+            if t <= pt + ulp_eps(t, pt):
+                t = pt + max(1e-15, span * 1e-4, abs(pt) * 1e-6)
+            adj.append((t, v))
+        raw = adj
     pref = UNITS[_pick_unit_idx([t for t, _ in raw])][1]
     prec = 5
-    for p_try in (5, 6, 7):
+    for p_try in (5, 6, 7, 8, 10, 12):
         prec = p_try
         strs = [fmt_eng(t, pref=pref, prec=p_try) for t, _ in raw]
         ok = True
@@ -433,83 +802,142 @@ def _fmt_pairs(raw, max_p=50):
             t0, t1 = raw[i][0], raw[i + 1][0]
             p0, p1 = parse_eng(strs[i], "t"), parse_eng(strs[i + 1], "t")
             eps = ulp_eps(t0, t1)
-            if p0 is None or p1 is None or p1 < p0 - eps or (t1 > t0 + eps and p1 <= p0 + eps):
+            need_strict = strict_mono or (t1 > t0 + eps)
+            if p0 is None or p1 is None or p1 < p0 - eps or (need_strict and p1 <= p0 + eps):
                 ok = False
                 break
         if ok:
             break
-    pts, prev_t = [], 0.0
+    pts, prev_t = [], None
     for t, v in raw:
-        ts = fmt_eng(max(prev_t, t), pref=pref, prec=prec)
+        tgt = t if prev_t is None else max(prev_t, t)
+        ts = fmt_eng(tgt, pref=pref, prec=prec)
         tn = parse_eng(ts, "t")
-        if tn is None or tn < prev_t - ulp_eps(prev_t, t):
-            ts = fmt_eng(prev_t, pref=pref, prec=prec)
-            tn = parse_eng(ts, "t") or prev_t
+        if strict_mono and prev_t is not None and (tn is None or tn <= prev_t + ulp_eps(prev_t, tgt)):
+            step = max(1e-15, span * 1e-4, abs(prev_t) * 1e-6)
+            ts, tn = _fmt_strict_t(max(tgt, prev_t + step), prev_t, pref)
+        elif tn is None or (prev_t is not None and tn < prev_t - ulp_eps(prev_t, tgt)):
+            ts = fmt_eng(prev_t if prev_t is not None else 0.0, pref=pref, prec=prec)
+            tn = parse_eng(ts, "t")
+            if tn is None:
+                tn = prev_t if prev_t is not None else 0.0
         vs = fmt_eng(v, prec=4)
         pts.append(mk_pt(ts, vs, tn, parse_eng(vs, "v")))
-        prev_t = max(prev_t, tn)
+        prev_t = tn if prev_t is None else max(prev_t, tn)
     return pts
 
 
-def _p_freq(d, k, lb):
-    v = parse_eng(d.get(k, ""), "f")
-    if v is None or not (1e-6 <= v <= 1e15):
-        raise PresetError(f"Invalid {lb}: enter positive freq (e.g. 24M, 32.768k)", (k,))
+def _fmt_bound(v):
+    return f"{v:g}"
+
+
+def _p_freq(d, k, lb, ex="24M"):
+    raw = str(d.get(k, "")).strip()
+    if not raw:
+        raise PresetError(f"{lb} is required \u2014 enter a frequency like {ex}", (k,))
+    v = parse_eng(raw, "f")
+    if v is None:
+        m = _NUM.match(raw)
+        if m and m.group(3):
+            raise PresetError(f"Unit '{m.group(3)}' isn't valid for {lb} \u2014 enter a frequency like {ex}", (k,))
+        raise PresetError(f"Invalid {lb} '{raw}' \u2014 enter a frequency like {ex} or 32.768k", (k,))
+    if v <= 0:
+        raise PresetError(f"{lb} must be greater than 0 (e.g. {ex})", (k,))
+    if not (1e-6 <= v <= 1e15):
+        raise PresetError(f"{lb} is out of range \u2014 enter a frequency like {ex}", (k,))
     return v
 
 
-def _p_time(d, k, lb, pos=False):
-    v = parse_eng(d.get(k, ""), "t")
-    if v is None or v > 1e6 or (v <= 0 if pos else v < 0):
-        raise PresetError(f"Invalid {lb}: enter {'>0' if pos else '>=0'} time (e.g. 10n, 5u)", (k,))
+def _p_time(d, k, lb, pos=False, ex="10n"):
+    raw = str(d.get(k, "")).strip()
+    if not raw:
+        raise PresetError(f"{lb} is required \u2014 enter a time like {ex}", (k,))
+    v = parse_eng(raw, "t")
+    if v is None:
+        m = _NUM.match(raw)
+        if m and m.group(3):
+            raise PresetError(f"Unit '{m.group(3)}' isn't valid for {lb} \u2014 enter a time like {ex}", (k,))
+        raise PresetError(f"Invalid {lb} '{raw}' \u2014 enter a time like {ex} or 5u", (k,))
+    if pos and v <= 0:
+        raise PresetError(f"{lb} must be greater than 0 (e.g. {ex})", (k,))
+    if not pos and v < 0:
+        raise PresetError(f"{lb} cannot be negative (enter 0 or a time like {ex})", (k,))
+    if v > 1e6:
+        raise PresetError(f"{lb} is too large \u2014 enter a shorter time like {ex}", (k,))
     return v
 
 
-def _p_volt(d, k, lb, nonneg=False, pos=False):
-    v = parse_eng(d.get(k, ""), "v")
-    if v is None or abs(v) > 1e6 or (pos and v <= 0) or (nonneg and v < 0):
-        raise PresetError(f"Invalid {lb}: enter {'>0' if pos else ('>=0' if nonneg else 'valid')} voltage", (k,))
+def _p_volt(d, k, lb, nonneg=False, pos=False, ex="1.8"):
+    raw = str(d.get(k, "")).strip()
+    if not raw:
+        raise PresetError(f"{lb} is required \u2014 enter a voltage like {ex}", (k,))
+    v = parse_eng(raw, "v")
+    if v is None:
+        m = _NUM.match(raw)
+        if m and m.group(3):
+            raise PresetError(f"Unit '{m.group(3)}' isn't valid for {lb} \u2014 enter a voltage like {ex}", (k,))
+        raise PresetError(f"Invalid {lb} '{raw}' \u2014 enter a voltage like {ex} or 500m", (k,))
+    if pos and v <= 0:
+        raise PresetError(f"{lb} must be greater than 0 (e.g. {ex})", (k,))
+    if nonneg and v < 0:
+        raise PresetError(f"{lb} cannot be negative (enter 0 or a voltage like {ex})", (k,))
+    if abs(v) > 1e6:
+        raise PresetError(f"{lb} is out of range \u2014 enter a voltage like {ex}", (k,))
     return v
 
 
-def _p_int(d, k, lb, lo, hi):
+def _p_int(d, k, lb, lo, hi, vpwl_hi_msg=None):
     s = str(d.get(k, "")).strip()
+    if not s:
+        raise PresetError(f"{lb} is required (enter a whole number from {lo} to {hi})", (k,))
     if not re.match(r"^[+-]?\d+$", s):
-        raise PresetError(f"{lb} must be integer {lo}..{hi}", (k,))
+        raise PresetError(f"{lb} must be a whole number from {lo} to {hi}", (k,))
     n = int(s)
-    if not (lo <= n <= hi):
-        raise PresetError(f"{lb} must be in {lo}..{hi}", (k,))
+    if n > hi and vpwl_hi_msg:
+        raise PresetError(vpwl_hi_msg, (k,))
+    if n < lo:
+        if lo == 0:
+            raise PresetError(f"{lb} cannot be negative (enter 0 to {hi})", (k,))
+        raise PresetError(f"{lb} must be at least {lo} (enter {lo} to {hi})", (k,))
+    if n > hi:
+        raise PresetError(f"{lb} can be at most {hi} (enter {lo} to {hi})", (k,))
     return n
 
 
-def _p_flt(d, k, lb, lo, hi):
+def _p_flt(d, k, lb, lo, hi, ex=None):
     try:
         v = float(str(d.get(k, "")).strip())
     except ValueError:
         v = float("nan")
     if not math.isfinite(v) or not (lo <= v <= hi):
-        raise PresetError(f"{lb} must be in {lo}..{hi}", (k,))
+        hint = f" (try {ex})" if ex else ""
+        raise PresetError(f"{lb} must be between {_fmt_bound(lo)} and {_fmt_bound(hi)}{hint}", (k,))
     return v
 
 
-def gen_preset(key, params=None, max_p=50):
+def gen_preset(key, params=None, max_p=50, strict_mono=None):
     if key not in PRESET_BY_KEY:
         raise PresetError(f"Unknown preset '{key}'")
     spec = PRESET_BY_KEY[key]
     d = {**preset_defaults(key), **(params or {})}
-    max_p = max(2, min(50, int(max_p or 50)))
+    eff_max = VPWLF_CAP if (max_p is None or int(max_p) <= 0) else max(2, min(VPWLF_CAP, int(max_p)))
+    unlimited = eff_max > 50
+    if strict_mono is None:
+        strict_mono = unlimited
+    lim_hint = "50-pt vpwl limit; use vpwlf for more"
     note, raw = "", []
 
     if key == "xo":
-        freq = _p_freq(d, "freq", "Freq")
-        cyc = _p_int(d, "cycles", "Cycles", 3, 24)
-        v0 = _p_volt(d, "v0", "V0", nonneg=True)
-        vmax = _p_volt(d, "vmax", "Vmax", pos=True)
-        slope = _p_flt(d, "slope", "Slope", 0.5, 8.0)
-        dc = _p_volt(d, "dc", "DC")
-        cap = max(1, (max_p - 1) // 2)
+        freq = _p_freq(d, "freq", "Freq", "24M")
+        hi = 500 if unlimited else 24
+        cyc = _p_int(d, "cycles", "Cycles", 3, hi, None if unlimited else "Max 24 cycles for vpwl (50-pt limit) \u2014 enter 3 to 24, or use vpwlf")
+        v0 = _p_volt(d, "v0", "V0", nonneg=True, ex="30m")
+        vmax = _p_volt(d, "vmax", "Vmax", pos=True, ex="900m")
+        slope = _p_flt(d, "slope", "Slope", 0.5, 8.0, "2.5")
+        dc = _p_volt(d, "dc", "DC", ex="0")
+        cap = max(1, (eff_max - 1) // 2)
         if cyc > cap:
-            cyc, note = cap, f"capped to {cap} cycles ({max_p}-pt limit)"
+            cyc, note = cap, f"capped to {cap} cycles ({eff_max}-pt limit)"
         nh, th = 2 * cyc, 0.5 / freq
         sig = lambda x: 1.0 / (1.0 + math.exp(-max(-60.0, min(60.0, x))))
         s0, s1 = sig(-0.85 * slope), sig(1.15 * slope)
@@ -520,14 +948,14 @@ def gen_preset(key, params=None, max_p=50):
             amp = v0 + (vmax - v0) * env
             raw.append(((k + 1) * th, dc + (amp if k % 2 == 0 else -amp)))
     elif key == "por":
-        vdd = _p_volt(d, "vdd", "VDD")
-        tramp = _p_time(d, "tramp", "Tramp")
-        thold = _p_time(d, "thold", "Thold")
-        dipv = _p_volt(d, "dipv", "DipV")
-        tdip = _p_time(d, "tdip", "Tdip")
-        tedge = _p_time(d, "tedge", "Tedge")
+        vdd = _p_volt(d, "vdd", "VDD", ex="1.8")
+        tramp = _p_time(d, "tramp", "Tramp", ex="10u")
+        thold = _p_time(d, "thold", "Thold", ex="20u")
+        dipv = _p_volt(d, "dipv", "DipV", ex="0.8")
+        tdip = _p_time(d, "tdip", "Tdip", ex="5u")
+        tedge = _p_time(d, "tedge", "Tedge", ex="500n")
         if tramp + thold + tdip + tedge <= 0:
-            raise PresetError("At least one timing parameter must be > 0", ("tramp", "thold", "tdip"))
+            raise PresetError("Set at least one duration (Tramp, Thold, or Tdip) greater than 0", ("tramp", "thold", "tdip"))
         t1 = tramp
         t2 = t1 + thold
         t3 = t2 + tedge
@@ -541,36 +969,39 @@ def gen_preset(key, params=None, max_p=50):
         if len(raw) < 2:
             raw.append((max(t6, 1e-9), vdd))
     elif key == "ring":
-        freq = _p_freq(d, "freq", "Freq")
-        vbase = _p_volt(d, "vbase", "Vbase")
-        vpk = _p_volt(d, "vpk", "Vpk")
+        freq = _p_freq(d, "freq", "Freq", "200M")
+        vbase = _p_volt(d, "vbase", "Vbase", ex="1.8")
+        vpk = _p_volt(d, "vpk", "Vpk", ex="400m")
         if abs(vpk) < 1e-18:
-            raise PresetError("Vpk must be non-zero", ("vpk",))
-        damp = _p_flt(d, "damp", "Damp", 0.05, 2.0)
-        cyc = _p_int(d, "cycles", "Cycles", 2, 20)
-        t0 = _p_time(d, "t0", "T0")
-        cap = max(1, (max_p - (3 if t0 > 0 else 2)) // 2)
+            raise PresetError("Vpk cannot be 0 \u2014 enter a peak bounce like 400m or -400m", ("vpk",))
+        damp = _p_flt(d, "damp", "Damp", 0.05, 2.0, "0.35")
+        hi = 500 if unlimited else 20
+        cyc = _p_int(d, "cycles", "Cycles", 2, hi, None if unlimited else "Max 20 cycles for vpwl (50-pt limit) \u2014 enter 2 to 20, or use vpwlf")
+        t0 = _p_time(d, "t0", "T0", ex="5n")
+        cap = max(1, (eff_max - (3 if t0 > 0 else 2)) // 2)
         if cyc > cap:
-            cyc, note = cap, f"capped to {cap} cycles ({max_p}-pt limit)"
+            cyc, note = cap, f"capped to {cap} cycles ({eff_max}-pt limit)"
         per = 1.0 / freq
         raw = [(0.0, vbase)] + ([(t0, vbase)] if t0 > 0 else [])
         for m in range(2 * cyc):
             raw.append((t0 + (0.25 + 0.5 * m) * per, vbase + vpk * math.exp(-damp * (m * 0.5)) * (1.0 if m % 2 == 0 else -1.0)))
         raw.append((t0 + cyc * per, vbase))
     elif key == "stair":
-        v0 = _p_volt(d, "v0", "V0")
-        v1 = _p_volt(d, "v1", "V1")
-        steps = _p_int(d, "steps", "Steps", 2, 20)
-        tstep = _p_time(d, "tstep", "Tstep", pos=True)
-        trise = _p_time(d, "trise", "Trise")
+        v0 = _p_volt(d, "v0", "V0", ex="0")
+        v1 = _p_volt(d, "v1", "V1", ex="1.8")
+        hi = 500 if unlimited else 20
+        steps = _p_int(d, "steps", "Steps", 2, hi, None if unlimited else "Max 20 steps for vpwl (50-pt limit) \u2014 enter 2 to 20, or use vpwlf")
+        tstep = _p_time(d, "tstep", "Tstep", pos=True, ex="10n")
+        trise = _p_time(d, "trise", "Trise", ex="200p")
         if trise >= tstep:
-            raise PresetError("Trise must be < Tstep", ("trise", "tstep"))
+            raise PresetError("Edge time (Trise) must be smaller than Step period (Tstep)", ("trise", "tstep"))
         mode = str(d.get("mode", "Up-Down")).strip()
         if mode not in ("Up", "Up-Down"):
-            raise PresetError("Mode must be Up or Up-Down", ("mode",))
-        cap = max(2, (max_p + 2) // 4 if mode == "Up-Down" else max_p // 2)
+            raise PresetError("Mode must be 'Up' or 'Up-Down'", ("mode",))
+        cap = max(2, (eff_max + 2) // 4 if mode == "Up-Down" else eff_max // 2)
         if steps > cap:
-            steps, note = cap, f"capped to {cap} steps ({max_p}-pt limit)"
+            steps = cap
+            note = f"capped to {cap} steps ({eff_max}-pt limit)" if unlimited else f"capped to {cap} steps ({lim_hint})"
         lvls = [v0 + (v1 - v0) * k / (steps - 1) for k in range(steps)]
         seq = (lvls + lvls[-2::-1]) if mode == "Up-Down" else lvls
         for j, lv in enumerate(seq):
@@ -579,23 +1010,25 @@ def gen_preset(key, params=None, max_p=50):
     elif key == "bits":
         clean = re.sub(r"[\s_]+", "", str(d.get("bits", "")).strip())
         if not clean or any(c not in ("0", "1") for c in clean):
-            raise PresetError("Bits must contain only 0 and 1", ("bits",))
-        vlo = _p_volt(d, "vlo", "Vlo")
-        vhi = _p_volt(d, "vhi", "Vhi")
-        tbit = _p_time(d, "tbit", "Tbit", pos=True)
-        tedge = _p_time(d, "tedge", "Tedge")
+            raise PresetError("Bits can only use 0 and 1 (e.g. 01011010)", ("bits",))
+        if unlimited and len(clean) > 2000:
+            raise PresetError("Max 2000 bits in vpwlf \u2014 shorten the bit sequence", ("bits",))
+        vlo = _p_volt(d, "vlo", "Vlo", ex="0")
+        vhi = _p_volt(d, "vhi", "Vhi", ex="1.8")
+        tbit = _p_time(d, "tbit", "Tbit", pos=True, ex="10n")
+        tedge = _p_time(d, "tedge", "Tedge", ex="200p")
         if tedge >= tbit:
-            raise PresetError("Tedge must be < Tbit", ("tedge", "tbit"))
+            raise PresetError("Edge time (Tedge) must be smaller than Bit period (Tbit)", ("tedge", "tbit"))
         runs = []
         for ch in clean:
             if runs and runs[-1][0] == ch:
                 runs[-1][1] += 1
             else:
                 runs.append([ch, 1])
-        max_r = max(1, max_p // 2)
+        max_r = max(1, eff_max // 2)
         if len(runs) > max_r:
             runs = runs[:max_r]
-            note = f"truncated to {sum(c for _, c in runs)}/{len(clean)} bits ({max_p}-pt limit)"
+            note = f"trimmed to {sum(c for _, c in runs)}/{len(clean)} bits ({eff_max}-pt limit)" if unlimited else f"trimmed to {sum(c for _, c in runs)}/{len(clean)} bits ({lim_hint})"
         bpos = 0
         for idx_r, (ch, cnt) in enumerate(runs):
             lv = vhi if ch == "1" else vlo
@@ -603,14 +1036,15 @@ def gen_preset(key, params=None, max_p=50):
             bpos += cnt
             raw.append((bpos * tbit, lv))
     elif key == "chirp":
-        f0 = _p_freq(d, "f0", "F0")
-        f1 = _p_freq(d, "f1", "F1")
-        amp = _p_volt(d, "amp", "Amp", pos=True)
-        dc = _p_volt(d, "dc", "DC")
-        cyc = _p_int(d, "cycles", "Cycles", 3, 22)
-        cap = max(1, (max_p - 1) // 2)
+        f0 = _p_freq(d, "f0", "F0", "20M")
+        f1 = _p_freq(d, "f1", "F1", "120M")
+        amp = _p_volt(d, "amp", "Amp", pos=True, ex="500m")
+        dc = _p_volt(d, "dc", "DC", ex="0")
+        hi = 500 if unlimited else 22
+        cyc = _p_int(d, "cycles", "Cycles", 3, hi, None if unlimited else "Max 22 cycles for vpwl (50-pt limit) \u2014 enter 3 to 22, or use vpwlf")
+        cap = max(1, (eff_max - 1) // 2)
         if cyc > cap:
-            cyc, note = cap, f"capped to {cap} cycles ({max_p}-pt limit)"
+            cyc, note = cap, f"capped to {cap} cycles ({eff_max}-pt limit)"
         nh, tcur, rat = 2 * cyc, 0.0, f1 / f0
         raw = [(0.0, dc)]
         for k in range(nh):
@@ -618,10 +1052,11 @@ def gen_preset(key, params=None, max_p=50):
             tcur += 0.5 / (f0 * (rat ** u))
             raw.append((tcur, dc + (amp if k % 2 == 0 else -amp)))
     elif key == "dither":
-        dc = _p_volt(d, "dc", "DC")
-        amp = _p_volt(d, "amp", "Amp", pos=True)
-        tstep = _p_time(d, "tstep", "Tstep", pos=True)
-        n_st = _p_int(d, "n", "N", 4, 40)
+        dc = _p_volt(d, "dc", "DC", ex="0")
+        amp = _p_volt(d, "amp", "Amp", pos=True, ex="50m")
+        tstep = _p_time(d, "tstep", "Tstep", pos=True, ex="10n")
+        hi = 1000 if unlimited else 40
+        n_st = _p_int(d, "n", "N", 4, hi, None if unlimited else "Max 40 steps for vpwl (50-pt limit) \u2014 enter 4 to 40, or use vpwlf")
         seed = _p_int(d, "seed", "Seed", 0, 999999)
         dtype = str(d.get("dtype", "TPDF")).strip()
         if dtype not in ("TPDF", "Uniform", "LFSR"):
@@ -638,10 +1073,10 @@ def gen_preset(key, params=None, max_p=50):
                     runs[-1][1] += 1
                 else:
                     runs.append([bit, 1])
-            max_r = max(1, max_p // 2)
+            max_r = max(1, eff_max // 2)
             if len(runs) > max_r:
                 runs = runs[:max_r]
-                note = f"truncated to {sum(c for _, c in runs)}/{n_st} steps ({max_p}-pt limit)"
+                note = f"trimmed to {sum(c for _, c in runs)}/{n_st} steps ({eff_max}-pt limit)" if unlimited else f"trimmed to {sum(c for _, c in runs)}/{n_st} steps ({lim_hint})"
             pos = 0
             for idx_r, (bit, cnt) in enumerate(runs):
                 lv = dc + (amp if bit else -amp)
@@ -649,10 +1084,11 @@ def gen_preset(key, params=None, max_p=50):
                 pos += cnt
                 raw.append((pos * tstep, lv))
         else:
-            cap = min(24, max(4, max_p // 2))
+            cap = min(1000, max(4, eff_max // 2)) if unlimited else min(24, max(4, eff_max // 2))
             eff_n = n_st
             if eff_n > cap:
-                eff_n, note = cap, f"capped to {cap} steps ({2 * cap}/{max_p} pts)"
+                eff_n = cap
+                note = f"capped to {cap} steps ({2 * cap}/{eff_max} pts)" if unlimited else f"capped to {cap} steps (50-pt limit; use vpwlf)"
             rng = random.Random(seed)
             xs = [rng.random() - rng.random() for _ in range(eff_n)] if dtype == "TPDF" else [rng.uniform(-1.0, 1.0) for _ in range(eff_n)]
             mu = sum(xs) / len(xs)
@@ -665,7 +1101,7 @@ def gen_preset(key, params=None, max_p=50):
                 raw.append((0.0 if j == 0 else j * tstep + tedge, lv))
                 raw.append(((j + 1) * tstep, lv))
 
-    return _fmt_pairs(raw, max_p), spec["edgetype"], note
+    return _fmt_pairs(raw, eff_max, strict_mono=strict_mono), spec["edgetype"], note
 
 
 _CSS_TPL = """
@@ -674,6 +1110,13 @@ window,.background,.drw{{background:{win_bg};color:{fg};font:8.5pt "Liberation S
 .hdr,.bot,menu,expander>title{{background:{bar_bg};color:{fg};}}
 .hdr{{border-bottom:1px solid {bdr_dk};padding:3px 8px;}}.bot{{border-top:1px solid {bdr_dk};padding:4px 8px;}}
 .tb{{background:{tb_bg};border-bottom:1px solid {bdr_dk};padding:3px 8px;}}
+.fbar{{background:{tb_bg};border-bottom:1px solid {bdr_dk};padding:3px 8px;}}
+.fbar entry{{padding:1px 5px;min-height:19px;}}
+.fbar button{{padding:1px 6px;min-height:19px;}}
+.fwarn-bar{{background:{b_warn_bg};border-bottom:1px solid {b_warn_bdr};padding:3px 8px;}}
+.fwarn-txt{{color:{b_warn_fg};font-weight:bold;font-size:8.1pt;}}
+button.fwarnb{{background:{b_warn_bg};color:{b_warn_fg};border-color:{b_warn_bdr};padding:1px 7px;min-height:18px;font-weight:bold;}}
+button.fwarnb:hover{{background:{act_bg};border-color:{accent};color:{act_fg};}}
 .pbar{{background:{pbar_bg};border-bottom:1px solid {pbar_bdr};border-left:3px solid {accent};padding:3px 7px;}}
 .ptag{{background:{ptag_bg};color:{ptag_fg};border:1px solid {ptag_bdr};border-radius:3px;padding:1px 6px;font-weight:bold;font-size:8pt;}}
 .plbl{{color:{plbl_fg};font-size:8pt;}}
@@ -903,6 +1346,19 @@ class DwellHelp:
         pw = max(120, min(320, nat.width))
         ph = max(28, nat.height)
         px, py = wx, wy + wh + 6
+        pgw = self.parent.get_window()
+        if pgw is not None:
+            try:
+                porg = pgw.get_origin()
+                px0, py0, pw0, ph0 = int(porg[-2]), int(porg[-1]), pgw.get_width(), pgw.get_height()
+                if px + pw > px0 + pw0 - 6:
+                    px = min(wx + ww - pw, px0 + pw0 - pw - 6)
+                if px < px0 + 6:
+                    px = px0 + 6
+                if py + ph > py0 + ph0 - 6 and wy - ph - 6 >= py0 + 6:
+                    py = wy - ph - 6
+            except Exception:
+                pass
         wa = self.parent._monitor_workarea(wx + ww // 2, wy + wh // 2)
         if wa:
             mx, my, mw, mh = wa
@@ -1040,15 +1496,15 @@ def validate_mods(mods):
     pf = str(mods.get("pwlfilter", "") or "").strip()
     if pf not in ("", "none", "nrc"):
         bad.add("pwlfilter")
-        errs.append(f"Invalid pwlfilter '{pf}': use default, none, or nrc")
+        errs.append(f"Filter (pwlfilter) '{pf}' is invalid \u2014 choose default, none, or nrc")
     et = str(mods.get("edgetype", "") or "").strip()
     if et not in ("", "linear", "halfsine"):
         bad.add("edgetype")
-        errs.append(f"Invalid edgetype '{et}': use default, linear, or halfsine")
+        errs.append(f"Edge Shape (edgetype) '{et}' is invalid \u2014 choose default, linear, or halfsine")
     ab = str(mods.get("abstime", "") or "").strip()
     if ab not in ("", "1", "0"):
         bad.add("abstime")
-        errs.append(f"Invalid abstime '{ab}': use default, 1, or 0")
+        errs.append(f"Time Mode (abstime) '{ab}' is invalid \u2014 choose default, 1 (Abs), or 0 (Rel)")
 
     parsed = {}
     for k in MODS:
@@ -1062,8 +1518,8 @@ def validate_mods(mods):
             continue
         if not valid_cdf_val(raw, kind):
             bad.add(k)
-            uh = {"t": "time", "v": "voltage", "f": "frequency", "g": "dimensionless number", "raw": "text"}[kind]
-            errs.append(f"Invalid {k} '{raw}': expected {uh} or expression")
+            mname, mex = MOD_NAMES[k]
+            errs.append(_explain_val_err(raw, kind, mname, mex))
             continue
         if kind != "raw":
             num = parse_eng(raw, kind)
@@ -1074,27 +1530,27 @@ def validate_mods(mods):
 
     if "stretch" in parsed and parsed["stretch"] <= 0.0:
         bad.add("stretch")
-        errs.append(f"Invalid stretch '{mods.get('stretch', '')}': must be > 0")
+        errs.append("Time Scale (stretch) must be > 0 (e.g. 1 or 2)")
     if "pwlperiod" in parsed and parsed["pwlperiod"] <= 0.0:
         bad.add("pwlperiod")
-        errs.append(f"Invalid pwlperiod '{mods.get('pwlperiod', '')}': must be > 0")
+        errs.append("Period (pwlperiod) must be > 0 (e.g. 100n)")
     if "twidth" in parsed and parsed["twidth"] < 0.0:
         bad.add("twidth")
-        errs.append(f"Invalid twidth '{mods.get('twidth', '')}': must be >= 0")
+        errs.append("Transition Width (twidth) cannot be negative (enter 0 or e.g. 5n)")
     if "twidth" in parsed and "pwlperiod" in parsed and parsed["pwlperiod"] > 0.0:
         tw_v, per_v = parsed["twidth"], parsed["pwlperiod"]
         if tw_v >= per_v - ulp_eps(tw_v, per_v):
             bad.add("twidth")
-            errs.append(f"Invalid twidth '{mods.get('twidth', '')}': must be < pwlperiod ({mods.get('pwlperiod', '')})")
+            errs.append("Transition Width (twidth) must be smaller than Period (pwlperiod)")
     if "rms" in parsed and parsed["rms"] < 0.0:
         bad.add("rms")
-        errs.append(f"Invalid rms '{mods.get('rms', '')}': must be >= 0")
+        errs.append("Target RMS (rms) cannot be negative (enter 0 or e.g. 0.5)")
     if "rolloff" in parsed and not (0.0 <= parsed["rolloff"] <= 1.0):
         bad.add("rolloff")
-        errs.append(f"Invalid rolloff '{mods.get('rolloff', '')}': must be in [0, 1]")
+        errs.append("Rolloff must be between 0 and 1 (e.g. 0.2)")
     if "pwlbandwidth" in parsed and parsed["pwlbandwidth"] <= 0.0:
         bad.add("pwlbandwidth")
-        errs.append(f"Invalid pwlbandwidth '{mods.get('pwlbandwidth', '')}': must be > 0")
+        errs.append("Bandwidth (pwlbandwidth) must be > 0 (e.g. 100M)")
     return bad, errs, syms
 
 
@@ -1246,9 +1702,14 @@ class WaveformCanvas(Gtk.DrawingArea):
             self.queue_draw()
 
     def _hit(self, px, py):
+        x0, y0, pw, ph = self._rect()
+        sx = pw / max(self.xmax - self.xmin, 1e-24)
+        sy = ph / max(self.ymax - self.ymin, 1e-24)
+        xmin, ymin, y_bot = self.xmin, self.ymin, y0 + ph
         best, bd = None, 110.25
         for i, (t, v, _, _) in enumerate(self._coords()):
-            x, y = self.tv2px(t, v)
+            x = x0 + (t - xmin) * sx
+            y = y_bot - (v - ymin) * sy
             d = (px - x) ** 2 + (py - y) ** 2
             if d <= bd and (best is None or d < bd - 1 or i == self.app.sel):
                 best, bd = i, d
@@ -1257,15 +1718,19 @@ class WaveformCanvas(Gtk.DrawingArea):
     def _hit_mid(self, px, py):
         if self.app.blank:
             return None
+        x0, y0, pw, ph = self._rect()
+        sx = pw / max(self.xmax - self.xmin, 1e-24)
+        sy = ph / max(self.ymax - self.ymin, 1e-24)
+        xmin, ymin, y_bot = self.xmin, self.ymin, y0 + ph
         cs, bd, btv = self._coords(), 121.0, None
         for (t0, v0, _, _), (t1, v1, _, _) in zip(cs, cs[1:]):
-            x0, y0 = self.tv2px(t0, v0)
-            x1, y1 = self.tv2px(t1, v1)
-            sl = (x1 - x0) ** 2 + (y1 - y0) ** 2
+            px0, py0 = x0 + (t0 - xmin) * sx, y_bot - (v0 - ymin) * sy
+            px1, py1 = x0 + (t1 - xmin) * sx, y_bot - (v1 - ymin) * sy
+            sl = (px1 - px0) ** 2 + (py1 - py0) ** 2
             if sl >= 576:
-                u = ((px - x0) * (x1 - x0) + (py - y0) * (y1 - y0)) / sl
+                u = ((px - px0) * (px1 - px0) + (py - py0) * (py1 - py0)) / sl
                 if 0.15 <= u <= 0.85:
-                    d = (px - x0 - u * (x1 - x0)) ** 2 + (py - y0 - u * (y1 - y0)) ** 2
+                    d = (px - px0 - u * (px1 - px0)) ** 2 + (py - py0 - u * (py1 - py0)) ** 2
                     if d < bd:
                         bd, btv = d, (t0 + u * (t1 - t0), v0 + u * (v1 - v0))
         return btv
@@ -1312,7 +1777,7 @@ class WaveformCanvas(Gtk.DrawingArea):
                 self.app.sel_pt(h)
                 t0, v0, ts, vs = self._coords()[h]
                 if ts and vs:
-                    self.app.status(f"Pt #{h + 1} is symbolic — edit t/V field", "warn")
+                    self.app.status(f"Point #{h + 1} uses a variable \u2014 edit its t or V box above", "warn")
                 else:
                     self.drag = {"m": "pt", "i": h, "px": (px, py), "tv": (t0, v0), "mv": False, "sn": self.app.capture(),
                                  "orig_pts": [dict(p) for p in self.app.points], "orig_cum": [c[0] for c in self._coords()],
@@ -1325,7 +1790,7 @@ class WaveformCanvas(Gtk.DrawingArea):
                 idx = self.app.ins_pt(tn, vn)
                 if idx is not None:
                     if clamped:
-                        self.app.status(f"Inserted Pt #{idx + 1} clamped to t=0 (type negative t explicitly if needed)")
+                        self.app.status(f"Added Point #{idx + 1} at t = 0 (type negative time in the box if needed)")
                     self._rins = (px, py, len(self.app.undo_s))
                     self.drag = {"m": "pt", "i": idx, "px": (px, py), "tv": (tn, vn), "mv": False, "sn": None,
                                  "orig_pts": [dict(p) for p in self.app.points], "orig_cum": [c[0] for c in self._coords()],
@@ -1372,7 +1837,7 @@ class WaveformCanvas(Gtk.DrawingArea):
                         prev_cum = orig_cum[i - 1] if i > 0 and i - 1 < len(orig_cum) else 0.0
                         if tn < prev_cum:
                             tn = prev_cum
-                            d["lim"] = (prev_cum, f"At #{i} limit (\u0394t=0)" if i > 0 else "At t=0 limit")
+                            d["lim"] = (prev_cum, f"Reached Point #{i} (step = 0)" if i > 0 else "Reached t = 0")
                         t_upd = max(0.0, tn - prev_cum)
                     else:
                         orig = d["orig_pts"]
@@ -1383,15 +1848,15 @@ class WaveformCanvas(Gtk.DrawingArea):
                         # Always clamp >= lo_t (never fold left or negative on canvas drag)
                         if tn < lo_t:
                             tn = lo_t
-                            d["lim"] = (lo_t, f"At #{pi + 1} limit" if (pi is not None and orig[pi]["tNum"] >= 0) else "At t=0 limit")
+                            d["lim"] = (lo_t, f"Stopped at Point #{pi + 1}" if (pi is not None and orig[pi]["tNum"] >= 0) else "Stopped at t = 0")
                         ripple = 0.0
                         if hi_t is not None and hi_t >= lo_t - ulp_eps(hi_t, lo_t) and tn > hi_t:
                             if ctrl:
                                 ripple = tn - hi_t
-                                d["lk"] = (d["lk"] + "+Ripple").lstrip("+")
+                                d["lk"] = (d["lk"] + "+Push").lstrip("+")
                             else:
                                 tn = hi_t
-                                d["lim"] = (hi_t, f"At #{ni + 1} limit \u2014 hold Ctrl or edit t to shift")
+                                d["lim"] = (hi_t, f"Stopped at Point #{ni + 1} \u2014 hold Ctrl to push later points")
                         # Apply ripple to subsequent numeric points only when rippling (or unwinding a ripple)
                         if ripple > 0.0 or d.get("rippled"):
                             sc = self.app.uscale()
@@ -1592,20 +2057,49 @@ class WaveformCanvas(Gtk.DrawingArea):
         cr.stroke()
         cr.restore()
 
+    _HS_LUT = {n: tuple((s / n, 0.5 * (1.0 - math.cos(math.pi * s / n))) for s in range(1, n + 1)) for n in (2, 3, 4, 6, 12, 24)}
+
     def _trace(self, cr, pts, hs=False):
-        cr.move_to(*self.tv2px(*pts[0]))
+        x0, y0, pw, ph = self._rect()
+        sx = pw / max(self.xmax - self.xmin, 1e-24)
+        sy = ph / max(self.ymax - self.ymin, 1e-24)
+        xmin, ymin = self.xmin, self.ymin
+        y_bot, x_lo, x_hi = y0 + ph, x0 - 4.0, x0 + pw + 4.0
+        px0 = x0 + (pts[0][0] - xmin) * sx
+        py0 = y_bot - (pts[0][1] - ymin) * sy
+        cr.move_to(px0, py0)
+        n = len(pts)
+        base_n = 24 if n <= 40 else (12 if n <= 150 else (6 if n <= 500 else 4))
+        base_lut = self._HS_LUT[base_n]
+        luts = self._HS_LUT
         for (t0, v0), (t1, v1) in zip(pts, pts[1:]):
-            if hs and (t1 - t0) > 1e-24 and abs(v1 - v0) > 1e-18:
-                for s in range(1, 25):
-                    u = s / 24.0
-                    cr.line_to(*self.tv2px(t0 + u * (t1 - t0), v0 + (v1 - v0) * 0.5 * (1 - math.cos(math.pi * u))))
+            xa = x0 + (t0 - xmin) * sx
+            xb = x0 + (t1 - xmin) * sx
+            ya = y_bot - (v0 - ymin) * sy
+            yb = y_bot - (v1 - ymin) * sy
+            if hs and (t1 - t0) > 1e-24 and abs(v1 - v0) > 1e-18 and xb >= x_lo and xa <= x_hi:
+                dx_px = abs(xb - xa)
+                if dx_px < 1.8:
+                    cr.line_to(xb, yb)
+                else:
+                    if dx_px < 3.5 and base_n > 2:
+                        lut = luts[2]
+                    elif dx_px < 6.5 and base_n > 4:
+                        lut = luts[4]
+                    elif dx_px < 12.0 and base_n > 6:
+                        lut = luts[6]
+                    else:
+                        lut = base_lut
+                    dx, dy = xb - xa, yb - ya
+                    for u, w in lut:
+                        cr.line_to(xa + u * dx, ya + w * dy)
             else:
-                cr.line_to(*self.tv2px(t1, v1))
+                cr.line_to(xb, yb)
 
     def _pwl(self, cr, pts, rgba, lw, hs, dash=None):
         cr.save()
         cr.set_line_cap(cairo.LINE_CAP_ROUND)
-        cr.set_line_join(cairo.LINE_JOIN_ROUND)
+        cr.set_line_join(cairo.LINE_JOIN_BEVEL if len(pts) > 80 else cairo.LINE_JOIN_ROUND)
         if dash:
             cr.set_dash(dash, 0)
         self._trace(cr, pts, hs)
@@ -1617,12 +2111,23 @@ class WaveformCanvas(Gtk.DrawingArea):
     def _draw_verts(self, cr, cs, x0, y0, pw, ph):
         p = self.app.pal
         bg, fg, cg, cy, cc, cr_c = p["c_bg"], p["c_fg"], p["c_cg"], p["c_cy"], p["c_cc"], p["c_cr"]
-        badges, occ, bad_rows, dense = [], [], self.app.bad_rows, len(cs) >= 20
-        top = [j for j in (self.hov, self.app.sel) if j is not None and 0 <= j < len(cs)]
-        order = [i for i in range(len(cs)) if i not in top] + list(dict.fromkeys(top))
+        badges, occ, bad_rows = [], [], self.app.bad_rows
+        n_cs = len(cs)
+        dense, ultra_dense = n_cs >= 20, n_cs > 80
+        sx = pw / max(self.xmax - self.xmin, 1e-24)
+        sy = ph / max(self.ymax - self.ymin, 1e-24)
+        xmin, ymin, y_bot = self.xmin, self.ymin, y0 + ph
+        top = [j for j in (self.hov, self.app.sel) if j is not None and 0 <= j < n_cs]
+        top_set = set(top)
+        if ultra_dense:
+            # Omit unselected non-special circular vertex markers at >80 pts for crisp 60fps curves
+            special = [i for i in range(n_cs) if i not in top_set and (i in bad_rows or cs[i][2] or cs[i][3])]
+            order = special + list(dict.fromkeys(top))
+        else:
+            order = [i for i in range(n_cs) if i not in top_set] + list(dict.fromkeys(top))
         for i in order:
             t, v, ts, vs = cs[i]
-            px, py = self.tv2px(t, v)
+            px, py = x0 + (t - xmin) * sx, y_bot - (v - ymin) * sy
             sel, hov, sym, bad = i == self.app.sel, i == self.hov, ts or vs, i in bad_rows
             occ.append((px - 10, py - 10, px + 10, py + 10))
             cr.save()
@@ -1652,7 +2157,7 @@ class WaveformCanvas(Gtk.DrawingArea):
                 else:
                     self._dot(cr, px, py, 3.1 if dense else 4.4, (*bg, 1), (*(cr_c if bad else cg), 1), 1.5 if dense else 1.9)
                     self._dot(cr, px, py, 1.3 if dense else 1.9, p["c_dot_bad"] if bad else p["c_dot_in"])
-                if len(cs) <= 18 or sel or hov or bad:
+                if n_cs <= 18 or sel or hov or bad:
                     below = (py <= y0 + 22) or (dense and v < -1e-18 and py < y0 + ph - 20)
                     self._txt(cr, str(i + 1), px, py + 12.0 if below else py - 11.5, FM + "7.5", (*cr_c, 1) if bad else (p["c_cy_txt"] if sel else (*fg, 0.78)), 0.5, 0.5)
             cr.restore()
@@ -1759,8 +2264,20 @@ class WaveformCanvas(Gtk.DrawingArea):
             if len(btv) >= 2:
                 bad_s = {(k, k + 1) for a_i, b_i in self.app.bad_segs for k in range(a_i, b_i)}
                 if not bad_s:
-                    self._pwl(cr, btv, (*cg, p["c_glow_a"]), 5.2, hs)
-                    self._pwl(cr, btv, (*cg, 1.0), 2.2, hs)
+                    cr.save()
+                    cr.set_line_cap(cairo.LINE_CAP_ROUND)
+                    cr.set_line_join(cairo.LINE_JOIN_BEVEL if len(btv) > 80 else cairo.LINE_JOIN_ROUND)
+                    self._trace(cr, btv, hs)
+                    if len(btv) <= 80:
+                        cr.set_line_width(5.2)
+                        cr.set_source_rgba(*cg, p["c_glow_a"])
+                        cr.stroke_preserve()
+                        cr.set_line_width(2.2)
+                    else:
+                        cr.set_line_width(1.6 if len(btv) > 200 else 1.9)
+                    cr.set_source_rgba(*cg, 1.0)
+                    cr.stroke()
+                    cr.restore()
                 else:
                     for seg_i in range(len(btv) - 1):
                         pair = [btv[seg_i], btv[seg_i + 1]]
@@ -1768,14 +2285,16 @@ class WaveformCanvas(Gtk.DrawingArea):
                             self._pwl(cr, pair, (*cr_c, 0.24), 5.4, False)
                             self._pwl(cr, pair, (*cr_c, 1.0), 2.6, False, [6, 4])
                         else:
-                            self._pwl(cr, pair, (*cg, p["c_glow_a"]), 5.2, hs)
-                            self._pwl(cr, pair, (*cg, 1.0), 2.2, hs)
+                            if len(btv) <= 80:
+                                self._pwl(cr, pair, (*cg, p["c_glow_a"]), 5.2, hs)
+                            self._pwl(cr, pair, (*cg, 1.0), 2.2 if len(btv) <= 80 else 1.8, hs)
 
         if eff:
             holds(eff, [3, 4], 1.2, (*co, 0.42), right_ok=(not has_per))
             self._pwl(cr, eff, (*co, 0.94), 2.0, hs, [7, 4])
-            for te, ve in eff:
-                self._dot(cr, *self.tv2px(te, ve), 2.6, (*co, 0.94))
+            if len(eff) <= 80:
+                for te, ve in eff:
+                    self._dot(cr, *self.tv2px(te, ve), 2.6, (*co, 0.94))
 
         if self.hmid and not self.drag:
             mx, my = self.tv2px(*self.hmid)
@@ -1797,7 +2316,15 @@ class WaveformCanvas(Gtk.DrawingArea):
             self._lines(cr, [(round(mpx) + 0.5, y0, round(mpx) + 0.5, y0 + ph), (x0, round(mpy) + 0.5, x0 + pw, round(mpy) + 0.5)], p["c_xhair"], 1, [3, 3])
 
         if blank:
-            msg = "Blank Default vpwl  (t1, t2 empty)\nClick canvas to place points, or choose a Preset above"
+            if self.app.is_vpwlf():
+                if self.app.file_as_var:
+                    msg = "File Name Is a Design Variable (file_as_var = ON)\nChoose a Preset to preview, or click Browse... to pick a .pwl file"
+                elif self.app.vcsv_detected:
+                    msg = "ViVA .vcsv File Detected (Read-Only Here)\nEdit its signal name in Raw CDF..., or click Browse... for a .pwl file"
+                else:
+                    msg = "New .pwl File (not saved yet)\nClick to place points, choose a Preset, or click Browse... for an existing file"
+            else:
+                msg = "Empty Waveform (no points yet)\nClick anywhere to place points, or choose a Preset above"
             _, mw, mh = self._lay(cr, msg, FS + "8.5", True)
             self._pill(cr, msg, x0 + (pw - mw - 28) * 0.5, y0 + (ph - mh - 18) * 0.5, FS + "8.5", p["c_pil_bg"], (*cc, 0.85), p["c_pil_fg"], 14, 9, 5, True)
 
@@ -1809,24 +2336,24 @@ class WaveformCanvas(Gtk.DrawingArea):
             lim = f"\n{d['lim'][1]}" if d.get("lim") else ""
             if self.app.is_rel_time():
                 dts = pt["t"] if pt["tNum"] is None else fmt_eng(pt["tNum"], "s")
-                t_hud = f"{fmt_eng(ct, 's')} (\u0394t={dts})"
+                t_hud = f"{fmt_eng(ct, 's')} (step={dts})"
             else:
                 t_hud = pt["t"] if pt["tNum"] is None else fmt_eng(ct, "s")
             hud = f"Pt #{dpt + 1}  t={t_hud}  V={pt['v'] if pt['vNum'] is None else fmt_eng(cv, 'V')}" + (f" [{fl_s}]" if fl_s else "") + f"\n\u0394t={fmt_eng(dt, 's')}  \u0394V={fmt_eng(dv, 'V')}{lim}"
             self._pill(cr, hud, x0 + 8, y0 + 8, FM + "8", p["c_hud_lim_bg"] if lim else p["c_hud_bg"], (*(cr_c if lim else cy), 0.90), p["c_hud_lim_fg"] if lim else p["c_hud_fg"], 8, 5, 3.5)
 
-        # Subtle top-right inside-plot notice pills (Rel Δt, pwlperiod < span, symbolic modifiers, NRC filter)
+        # Subtle top-right inside-plot notice pills (Relative Time, Period < length, variable modifiers, Cosine Filter)
         if not blank:
             notices = []
             if self.app.is_rel_time():
-                notices.append(("Rel \u0394t", p["c_pil_bg"], (*cc, 0.92), p["c_pil_fg"]))
+                notices.append(("Relative Time", p["c_pil_bg"], (*cc, 0.92), p["c_pil_fg"]))
             if per_short:
-                notices.append(("pwlperiod < span", p["c_hud_bg"], (*co, 0.92), p["c_hud_fg"]))
+                notices.append(("Period < length", p["c_hud_bg"], (*co, 0.92), p["c_hud_fg"]))
             if self.app.sym_mods:
                 sm = ",".join(self.app.sym_mods[:3]) + ("\u2026" if len(self.app.sym_mods) > 3 else "")
-                notices.append((f"Sym mod: {sm}", p["c_pil_bg"], (*cc, 0.92), p["c_pil_fg"]))
+                notices.append((f"Variables: {sm}", p["c_pil_bg"], (*cc, 0.92), p["c_pil_fg"]))
             if self.app.mods.get("pwlfilter", "").strip() == "nrc":
-                notices.append(("NRC filter", p["c_pil_bg"], (*cc, 0.92), p["c_pil_fg"]))
+                notices.append(("Cosine Filter", p["c_pil_bg"], (*cc, 0.92), p["c_pil_fg"]))
             rx_cur = x0 + pw - 6
             for ntxt, nbg, nbdr, nfg in reversed(notices):
                 _, nw, _ = self._lay(cr, ntxt, FM + "7.4")
@@ -1904,16 +2431,23 @@ class WaveformCanvas(Gtk.DrawingArea):
 
 class VPWLEditorWindow(Gtk.Window):
     DEF_W, DEF_H, DRW_W = 760, 520, 290
-    HINT = "Click: add \u00b7 Drag (Ctrl=ripple) \u00b7 Axis Ctrl+Wheel: X/Y zoom \u00b7 R-click: del"
+    HINT = "Click: add \u00b7 Drag (Ctrl pushes pts) \u00b7 Axis Wheel: zoom \u00b7 R-click: del"
 
-    def __init__(self, demo=False, scenario="standard", expanded=False, theme="dark", preset=None):
+    def __init__(self, demo=False, scenario="standard", expanded=False, theme="dark", preset=None, kind="vpwl", file_path=None):
         super().__init__(title="VPWL Visual Editor")
-        self.demo, self.max_p, self.points = demo, 50, []
+        self.demo = demo
+        self.kind = "vpwlf" if str(kind or "vpwl").strip().lower() == "vpwlf" else "vpwl"
+        self.max_p, self.points = (VPWLF_CAP if self.kind == "vpwlf" else 50), []
+        self.file_name, self.file_as_var, self.cwd, self.default_file = "", False, "", ""
+        self.vcsv_detected, self.file_parse_err = False, ""
+        self.orig_file_path, self.orig_file_existed, self.orig_file_bytes = "", False, None
+        self._file_snapshots, self._written_paths = {}, []
+        self._store_dirty, self._inst_meta = False, {"lib": "OTA", "cell": "testuse", "name": "V0"}
         self.mods, self.blank, self.sel, self._init_s = {k: "" for k in MODS}, False, None, None
         self.undo_s, self.redo_s, self.snap, self.uidx, self.drw_open, self._busy = [], [], True, 1, False, False
         self.active_preset, self.preset_vals, self.pbar_open, self._pbar_key, self._p_widgets = None, {}, False, None, {}
         self.bad_segs, self.bad_rows, self.bad_t_rows, self.bad_v_rows, self.val_errs, self.has_neg = [], set(), set(), set(), [], False
-        self.bad_mods, self.sym_mods = set(), []
+        self.bad_mods, self.sym_mods, self._status_lvl = set(), [], "info"
         self._closed, self._buf, self._dec, self._fd, self._watch = False, "", codecs.getincrementaldecoder("utf-8")("replace"), None, None
         self._shown, self._pending_pos, self._pos_checks, self._show_timer = False, None, 0, None
         self.theme, self.pal, self._css_prov, self._css_added = None, THEMES["dark"], Gtk.CssProvider(), False
@@ -1930,13 +2464,14 @@ class VPWLEditorWindow(Gtk.Window):
         self.connect("delete-event", lambda _w, _e: (None if self.demo else self._emit_closed(), self._shutdown(), False)[2])
         self.connect("key-press-event", self._on_win_key)
 
-        emp, inst = {k: "" for k in MODS}, {"lib": "OTA", "cell": "testuse", "name": "V0"}
+        emp = {k: "" for k in MODS}
+        inst = {"lib": "OTA", "cell": "testuse", "name": "V1" if (self.kind == "vpwlf" or scenario == "xo60") else "V0"}
         demos = {
             "blank": ([mk_pt("", "0"), mk_pt("", "0")], emp, "Demo: blank default vpwl", None),
             "overlays": ([mk_pt(*p) for p in (("0", "0"), ("10n", "0"), ("14n", "1.8"), ("40n", "1.8"), ("48n", "vdd"), ("t_rise", "vdd"), ("72n", "0"), ("90n", "0"))],
                          {**emp, "td": "8n", "vo": "0.15", "scale": "0.85", "pwlperiod": "90n", "twidth": "5n", "edgetype": "halfsine"}, "Demo: halfsine, periodic, effective & symbolic", 4),
             "broken": ([mk_pt(*p) for p in (("-28n", "-240m"), ("8n", "-210m"), ("100n", "-100m"), ("76n", "40m"))],
-                       emp, "Demo: non-monotonic time error detection", 2),
+                       emp, "Demo: out-of-order time error detection", 2),
             "reltime": ([mk_pt(*p) for p in (("0", "0"), ("10n", "0"), ("2n", "1.8"), ("20n", "1.8"), ("3n", "0.9"), ("15n", "0.9"), ("2n", "1.4"))],
                         {**emp, "abstime": "0", "pwlperiod": "60n", "twidth": "6n"}, "Demo: abstime=0 (Relative \u0394t) + pwlperiod/twidth linear wrap", 2),
             "nrc": ([mk_pt(*p) for p in (("0", "0"), ("5n", "0.8"), ("10n", "1.2"), ("15n", "-0.4"), ("20n", "-0.9"), ("25n", "0.6"), ("30n", "0"))],
@@ -1945,14 +2480,26 @@ class VPWLEditorWindow(Gtk.Window):
                          emp, self.HINT, 2),
         }
         if demo:
-            pkey = preset or ("xo" if scenario == "xo" else None)
-            if pkey in PRESET_BY_KEY:
-                self._load_state(inst, [mk_pt("0", "0"), mk_pt("10n", "0")], emp, 50, self.HINT)
+            dkind = "vpwlf" if (self.kind == "vpwlf" or scenario == "xo60") else "vpwl"
+            dmax = 0 if dkind == "vpwlf" else 50
+            df_def = file_path or os.path.join(os.getcwd(), "testuse_V1.pwl")
+            if scenario == "xo60":
+                self._load_state(inst, [mk_pt("0", "0"), mk_pt("10n", "0")], emp, dmax, self.HINT,
+                                 kind=dkind, file_name=df_def, cwd=os.getcwd(), default_file=df_def)
+                self._apply_preset("xo", {**preset_defaults("xo"), "cycles": "60"}, open_bar=True, push_hist=False)
+                self._init_s = self.capture()
+            elif (preset or ("xo" if scenario == "xo" else None)) in PRESET_BY_KEY:
+                pkey = preset or "xo"
+                self._load_state(inst, [mk_pt("0", "0"), mk_pt("10n", "0")], emp, dmax, self.HINT,
+                                 kind=dkind, file_name=df_def if dkind == "vpwlf" else "", cwd=os.getcwd(), default_file=df_def)
                 self._apply_preset(pkey, preset_defaults(pkey), open_bar=True, push_hist=False)
                 self._init_s = self.capture()
+            elif dkind == "vpwlf" and file_path and os.path.isfile(resolve_pwl_path(file_path, os.getcwd())):
+                self._load_state(inst, [], emp, 0, None, kind="vpwlf", file_name=file_path, cwd=os.getcwd(), default_file=df_def)
             else:
                 pts, md, msg, si = demos.get(scenario, demos["standard"])
-                self._load_state(inst, pts, md, 50, msg)
+                self._load_state(inst, pts, md, dmax, msg,
+                                 kind=dkind, file_name=df_def if dkind == "vpwlf" else "", cwd=os.getcwd(), default_file=df_def)
                 if si is not None:
                     self.sel_pt(si)
         else:
@@ -2118,6 +2665,9 @@ class VPWLEditorWindow(Gtk.Window):
     def is_rel_time(self):
         return self.mods.get("abstime", "").strip() == "0"
 
+    def is_vpwlf(self):
+        return self.kind == "vpwlf"
+
     def _qmark(self, title, body=""):
         eb = Gtk.EventBox(visible_window=False, above_child=True)
         eb.set_valign(Gtk.Align.CENTER)
@@ -2157,14 +2707,14 @@ class VPWLEditorWindow(Gtk.Window):
         pk(root, self._cls(Gtk.DrawingArea(height_request=2), "red"))
 
         hdr = pk(root, box(7, "hdr"))
-        pk(hdr, lbl("VPWL", "brand"))
+        self.brand_lbl = pk(hdr, lbl("VPWL", "brand"))
         pk(hdr, vs(), False, 1)
         self.inst_lbl = pk(hdr, lbl("V0 (OTA/testuse)", ("inst", "mono"), xalign=0.0, ellipsize=Pango.EllipsizeMode.END), True)
         self.hdr_help = pk(hdr, self._qmark(
             "Canvas & Keyboard Shortcuts",
             "\u2022 Click plot or segment '+' : Add point\n"
             "\u2022 Drag point : Move (Shift = H/V lock, Alt = free snap)\n"
-            "\u2022 Ctrl + Drag right : Ripple-shift later points\n"
+            "\u2022 Ctrl + Drag right : Push later points forward together\n"
             "\u2022 Right-click point or Del : Delete point\n"
             "\u2022 Arrow keys : Nudge selected (Shift = coarse)\n"
             "\u2022 Wheel / Axis Wheel : Zoom (X or Y on axis strip)\n"
@@ -2174,8 +2724,8 @@ class VPWLEditorWindow(Gtk.Window):
         self.raw_b = pk(hdr, btn(
             "Raw CDF...", lambda _b: self._commit("switch_raw_cdf"), "rb",
             ("Switch to Virtuoso Edit Object Properties",
-             "Applies current waveform edits and opens Virtuoso's native CDF form.\n"
-             "AC/XF/PAC/Noise/Temp parameters (acm, acp, xfm, pacm, pacp, noisefile, FNpairs, tc1..tnom) are preserved untouched and editable there."),
+             "Applies your waveform edits and opens Virtuoso's native properties form.\n"
+             "AC, noise, and temperature settings (acm, acp, noisefile, tc1/tc2/tnom) stay untouched and can be edited there."),
         ), False, 0, True)
         self.drw_btn = pk(hdr, btn(
             "Points \u25b8", self._toggle_drw, None,
@@ -2206,6 +2756,13 @@ class VPWLEditorWindow(Gtk.Window):
         mi_r = Gtk.MenuItem(label="Clear / Reset")
         mi_r.connect("activate", lambda _m: self._preset("__reset__"))
         pm.append(mi_r)
+        pm.append(Gtk.SeparatorMenuItem())
+        mi_imp = Gtk.MenuItem(label="Import .pwl...")
+        mi_imp.connect("activate", lambda _m: self._import_pwl_dialog())
+        pm.append(mi_imp)
+        mi_exp = Gtk.MenuItem(label="Export .pwl...")
+        mi_exp.connect("activate", lambda _m: self._export_pwl_dialog())
+        pm.append(mi_exp)
         pm.show_all()
         pb.set_popup(pm)
         pk(tb, pb, False, 2)
@@ -2242,12 +2799,12 @@ class VPWLEditorWindow(Gtk.Window):
         self.help.attach(
             self.mt,
             lambda: (
-                f"Point #{self.sel + 1} Relative \u0394t" if (self.is_rel_time() and self.sel is not None) else (
+                f"Point #{self.sel + 1} Time Step (\u0394t)" if (self.is_rel_time() and self.sel is not None) else (
                     f"Point #{self.sel + 1} Time (t)" if self.sel is not None else "Selected Point Time"
                 ),
-                "Relative mode (abstime=0): non-negative \u0394t increment from previous point (e.g. 10n, 2u, t_step). Press Enter to commit."
+                "Relative Time mode (abstime = 0): step duration after the previous point (e.g. 10n, 2u, or a variable). Press Enter to apply."
                 if self.is_rel_time() else
-                "Absolute time: enter SI number (10n, 0.5u, 100m, 50%) or expression (t_rise, max(t1, t2)). Raising t past the next point auto-ripples later points.",
+                "Absolute time from t = 0: enter a value like 10n, 0.5u, or a variable like t_rise. Moving past the next point shifts later points forward.",
             ),
         )
         pk(micro, lbl("V:", "mono"))
@@ -2257,19 +2814,84 @@ class VPWLEditorWindow(Gtk.Window):
         self.help.attach(
             self.mv,
             lambda: (f"Point #{self.sel + 1} Voltage (V)" if self.sel is not None else "Selected Point Voltage",
-                     "Enter SI voltage (1.8, -500m, 0) or Spectre expression (vdd, pPar(\"vhi\", 1.8)). Press Enter to commit."),
+                     "Enter a voltage (e.g. 1.8, -500m, 0) or Spectre variable/expression (vdd, pPar(\"vhi\", 1.8)). Press Enter to apply."),
         )
+
+        # Contextual PWL File bar (visible ONLY in vpwlf mode; hidden in vpwl mode)
+        self.fbar = pk(root, box(5, "fbar"))
+        pk(self.fbar, lbl("PWL File:", ("modl", "mono")))
+        self.file_entry = pk(self.fbar, Gtk.Entry(hexpand=True, placeholder_text="/path/to/waveform.pwl"), True)
+        self.file_entry.connect("changed", self._on_file_entry_changed)
+        self.file_entry.connect("activate", self._on_file_entry_activate)
+        self.help.attach(
+            self.file_entry, "PWL File Path (fileName)",
+            "Path stored in the vpwlf instance 'fileName' property.\n"
+            "\u2022 Relative paths use the Virtuoso working folder; ~ and $VAR expand automatically.\n"
+            "\u2022 File is saved safely on Apply / OK / Raw CDF... and restored on Revert / Cancel.",
+        )
+        self.file_browse_b = pk(self.fbar, btn(
+            "Browse...", self._browse_pwl_file, None,
+            ("Browse PWL File", "Select an existing .pwl file to load, or specify a new .pwl path to create on Apply/OK."),
+        ))
+        self.file_reload_b = pk(self.fbar, btn(
+            "Reload", self._reload_pwl_file, None,
+            ("Reload from Disk", "Re-read (time, voltage) points from the current PWL File path (undoable with Ctrl+Z)."),
+        ))
+        self.file_help = pk(self.fbar, self._qmark(
+            "Spectre .pwl File Rules (analogLib/vpwlf)",
+            "\u2022 One point per line: 'time voltage' separated by spaces, tabs, or a comma.\n"
+            "\u2022 Comments: lines starting with ; * // # are ignored; only '#' is allowed after values.\n"
+            "\u2022 Units: use SI prefixes like p, n, u, m, k, M (no unit letters like ns or mV \u2014 saved automatically).\n"
+            "\u2022 Increasing times: each point must have a strictly later time than the one before it (no duplicates; in Relative Time mode each step must be > 0).\n"
+            "\u2022 Paths: relative paths use the Virtuoso working folder; ~ and $VAR expand automatically.\n"
+            "\u2022 Design variable mode (file_as_var): turns off automatic file saving when fileName is a variable.",
+        ))
+        self.fbar.show_all()
+        self.fbar.hide()
+        self.fbar.set_no_show_all(True)
+
+        # Contextual amber notice bar (file_as_var=ON or ViVA .vcsv read-only guard)
+        self.fwarn_bar = pk(root, box(6, "fwarn-bar"))
+        fwarn_eb = Gtk.EventBox(visible_window=False, above_child=True)
+        self.fwarn_lbl = lbl("", "fwarn-txt", xalign=0.0, ellipsize=Pango.EllipsizeMode.END)
+        fwarn_eb.add(self.fwarn_lbl)
+        self.help.attach(
+            fwarn_eb,
+            lambda: ("File Notice", self.fwarn_lbl.get_text())
+            if (self.fwarn_lbl.get_text() and self.fwarn_lbl.get_layout().is_ellipsized()) else ("", ""),
+        )
+        pk(self.fwarn_bar, fwarn_eb, True)
+        self.fwarn_btn = pk(self.fwarn_bar, btn(
+            "Use File Path", self._disable_file_as_var, "fwarnb",
+            ("Switch to File Path Mode", "Clear file_as_var so this instance uses a real .pwl file path on disk."),
+        ), False, 0, True)
+        self.fwarn_bar.show_all()
+        self.fwarn_btn.set_no_show_all(True)
+        self.fwarn_bar.hide()
+        self.fwarn_bar.set_no_show_all(True)
 
         # Contextual parametric preset modifier bar (hidden by default on startup)
         self.pbar = pk(root, box(5, "pbar"))
         self.pbar.hide()
         self.pbar.set_no_show_all(True)
 
-        # Inline non-monotonic / syntax error banner (hidden unless blocking error exists)
+        # Inline validation error banner (hidden unless blocking error exists)
         self.err_bar = pk(root, box(6, "err-bar"))
-        self.err_lbl = pk(self.err_bar, lbl("", "err-txt", xalign=0.0, ellipsize=Pango.EllipsizeMode.END), True)
-        self.sort_fix_b = pk(self.err_bar, btn("Sort t", self._sort_pts, "fixb", ("Sort Points by Time", "Reorder numeric points chronologically by timestamp.")), False, 0, True)
-        self.shift_fix_b = pk(self.err_bar, btn("Auto-Shift", self._auto_shift_all, "fixb", ("Auto-Shift Non-Monotonic Steps", "Shift later timestamps forward so every step stays monotonic.")), False, 0, True)
+        err_eb = Gtk.EventBox(visible_window=False, above_child=True)
+        self.err_lbl = lbl("", "err-txt", xalign=0.0, ellipsize=Pango.EllipsizeMode.END)
+        err_eb.add(self.err_lbl)
+        self.help.attach(
+            err_eb,
+            lambda: (
+                ("Validation Errors" if len(self.val_errs) > 1 else "Validation Error",
+                 "\n".join(f"\u2022 {e}" for e in self.val_errs))
+                if (len(self.val_errs) > 1 or (self.val_errs and self.err_lbl.get_layout().is_ellipsized()))
+                else ("", "")
+            ),
+        )
+        pk(self.err_bar, err_eb, True)
+        self.sort_fix_b = pk(self.err_bar, btn("Sort t", self._sort_pts, "fixb", ("Sort Points by Time", "Reorder points from earliest time to latest.")), False, 0, True)
+        self.shift_fix_b = pk(self.err_bar, btn("Auto-Shift", self._auto_shift_all, "fixb", ("Auto-Shift Out-of-Order Times", "Automatically shift later timestamps forward so times stay increasing.")), False, 0, True)
         self.err_bar.show_all()
         self.sort_fix_b.set_no_show_all(True)
         self.shift_fix_b.set_no_show_all(True)
@@ -2289,16 +2911,21 @@ class VPWLEditorWindow(Gtk.Window):
         self.drawer.set_hexpand(False)
         db = pk(self.drawer, box(3))
         pk(db, lbl("Points", "sec", xalign=0.0))
-        pk(db, self._qmark(
-            "PWL Points Table (Max 50 Pairs)",
-            "\u2022 SI suffixes: y..Y (f, p, n, u/\u00b5, m, c, %, k, M/meg, G, T, P...)\n"
-            "\u2022 Expressions: vdd, t_rise, max(t1, t2), pPar(\"vdd\", 1.8)\n"
-            "\u2022 Auto-ripple: raising t past next point shifts later points\n"
-            "\u2022 Mode: abstime=1/default uses absolute t; abstime=0 uses relative \u0394t increments.",
-        ))
+        pk(db, self._qmark(lambda: (
+            "PWL File Points Table (Up to 5000 Points)" if self.is_vpwlf() else "PWL Points Table (Max 50 Points)",
+            ("\u2022 Numbers & SI prefixes: e.g. 10n, 1.5u, -500m, 2k, 24M (saved in Spectre-safe format)\n"
+             "\u2022 Increasing times: each point must have a strictly later time than the one before it (no duplicates)\n"
+             "\u2022 Variables & expressions: vdd, t_rise, t1 + 2n\n"
+             "\u2022 Time mode: Absolute (default) uses time from 0; Relative (abstime = 0) uses step durations > 0.")
+            if self.is_vpwlf() else
+            ("\u2022 Numbers & SI prefixes: e.g. 10n, 1.5u, -500m, 2k, 24M\n"
+             "\u2022 Variables & expressions: vdd, t_rise, max(t1, t2), pPar(\"vdd\", 1.8)\n"
+             "\u2022 Automatic shift: raising a time past the next point pushes later points forward\n"
+             "\u2022 Time mode: Absolute (default) uses time from 0; Relative (abstime = 0) uses step durations."),
+        )))
         pk(db, Gtk.Box(), True)
         for t_b, cb_b, tip_b in (
-            ("+Add", self._add_pt, ("Add Point", "Append a new (t, V) pair at the end of the waveform (max 50 pairs).")),
+            ("+Add", self._add_pt, lambda: ("Add Point", f"Append a new (t, V) pair at the end of the waveform (cap {self.max_p} pairs).")),
             ("Del", lambda _b: self.del_pt(self.sel if self.sel is not None else len(self.points) - 1), ("Delete Point (Del)", "Remove the selected point (minimum 1 pair required).")),
             ("Sort", self._sort_pts, ("Sort Points", "Sort numeric points chronologically in Absolute time mode.")),
         ):
@@ -2332,10 +2959,10 @@ class VPWLEditorWindow(Gtk.Window):
         self.mod_exp_lbl = pk(eh, lbl("Spectre Modifiers"))
         pk(eh, self._qmark(
             "Spectre PWL Modifiers (14 Params)",
-            "Spectre vsource (type=pwl) transforms applied at simulation time.\n"
+            "Spectre waveform transforms applied at simulation time.\n"
             "\u2022 Orange dashed overlay previews td, vo, scale, stretch & rms.\n"
             "\u2022 Cyan dashed overlay previews pwlperiod & linear twidth wrap.\n"
-            "\u2022 AC/XF/PAC/Noise/Temp params (acm, acp, noisefile, tc1..tnom) are preserved untouched \u2014 edit in Raw CDF...",
+            "\u2022 AC, noise, and temperature settings (acm, acp, noisefile, tc1/tc2/tnom) stay untouched \u2014 edit them in Raw CDF...",
         ))
         eh.show_all()
         self.mod_exp.set_label_widget(eh)
@@ -2399,12 +3026,43 @@ class VPWLEditorWindow(Gtk.Window):
         self.drawer.set_no_show_all(True)
 
         bot = pk(root, box(8, "bot"))
-        self.st_lbl = pk(bot, lbl(self.HINT, "st-info", xalign=0.0, ellipsize=Pango.EllipsizeMode.END), True)
+        st_eb = Gtk.EventBox(visible_window=False, above_child=True)
+        self.st_lbl = lbl(self.HINT, "st-info", xalign=0.0, ellipsize=Pango.EllipsizeMode.END)
+        st_eb.add(self.st_lbl)
+        self._st_eb = st_eb
+        self.help.attach(
+            st_eb,
+            lambda: (
+                {"err": "Error Details", "warn": "Warning", "ok": "Status", "info": "Status"}.get(self._status_lvl, "Status"),
+                self.st_lbl.get_text(),
+            ) if (self.st_lbl.get_text() and self.st_lbl.get_layout().is_ellipsized()) else ("", ""),
+        )
+        pk(bot, st_eb, True)
         br = pk(bot, box(5), False, 0, True)
-        pk(br, btn("Revert", lambda _b: self._act("revert"), "ab", ("Revert Instance", "Restore all points and modifiers to their original state when opened.")))
-        pk(br, btn("Cancel", lambda _b: self._act("cancel"), "ab", ("Cancel (Esc)", "Discard uncommitted edits and close the visual editor.")))
-        self.apply_b = pk(br, btn("Apply", lambda _b: self._commit("apply"), "ab", ("Apply (Ctrl+S)", "Write current waveform and modifiers to the Virtuoso instance without closing.")))
-        self.ok_b = pk(br, btn("OK", lambda _b: self._commit("ok"), "okb", ("Apply & Close", "Write current waveform and modifiers to the Virtuoso instance and close.")))
+        pk(br, btn("Revert", lambda _b: self._act("revert"), "ab", lambda: (
+            "Revert Instance",
+            "Restore original CDF parameters and roll back any .pwl file changes written during this session."
+            if self.is_vpwlf() else
+            "Restore all points and modifiers to their original state when opened.",
+        )))
+        pk(br, btn("Cancel", lambda _b: self._act("cancel"), "ab", lambda: (
+            "Cancel (Esc)",
+            "Discard edits (rolling back any .pwl file written after Apply) and close."
+            if self.is_vpwlf() else
+            "Discard uncommitted edits and close the visual editor.",
+        )))
+        self.apply_b = pk(br, btn("Apply", lambda _b: self._commit("apply"), "ab", lambda: (
+            "Apply (Ctrl+S)",
+            "Write the .pwl file atomically and update the Virtuoso vpwlf instance without closing."
+            if self.is_vpwlf() else
+            "Write current waveform and modifiers to the Virtuoso instance without closing.",
+        )))
+        self.ok_b = pk(br, btn("OK", lambda _b: self._commit("ok"), "okb", lambda: (
+            "Apply & Close",
+            "Write the .pwl file atomically, update the Virtuoso vpwlf instance, and close."
+            if self.is_vpwlf() else
+            "Write current waveform and modifiers to the Virtuoso instance and close.",
+        )))
 
     def _toggle_drw(self, b):
         want = b.get_active()
@@ -2413,6 +3071,8 @@ class VPWLEditorWindow(Gtk.Window):
         w, h = self.get_size()
         self.drw_open = want
         b.set_label("Points \u25be" if want else "Points \u25b8")
+        if want and self._store_dirty:
+            self._rebuild_store()
         self.drawer.show() if want else self.drawer.hide()
         if self.get_realized():
             self.resize(w + self.DRW_W if want else max(640, w - self.DRW_W), h)
@@ -2439,9 +3099,11 @@ class VPWLEditorWindow(Gtk.Window):
         self.active_preset = s[4] if len(s) > 4 else None
         self.preset_vals = dict(s[5]) if len(s) > 5 else {}
         self.pbar_open = bool(s[6]) if len(s) > 6 else False
+        if not self.blank:
+            self.file_parse_err = ""
         if self.sel is not None and self.sel >= len(self.points):
             self.sel = len(self.points) - 1 if self.points else None
-        self._sync_pbar(rebuild=(self._pbar_key != self.active_preset))
+        self._sync_pbar(rebuild=(self._pbar_key != (self.active_preset, self.kind)))
         self.sync_views()
         self._sync_mods()
         if self.blank:
@@ -2461,37 +3123,64 @@ class VPWLEditorWindow(Gtk.Window):
             self.status("Undid" if is_undo else "Redid")
 
     def status(self, msg, lvl="info"):
+        self._status_lvl = lvl
         self.st_lbl.set_text(msg)
         self._cls(self.st_lbl, f"st-{lvl}", ("st-info", "st-ok", "st-warn", "st-err"))
 
     def _revalidate(self):
         segs, t_rows, v_rows, errs, has_neg = [], set(), set(), [], False
+        has_inv, has_dup, has_rel_bad = False, False, False
         rel = self.is_rel_time()
+        vpwlf = self.is_vpwlf()
+        if vpwlf:
+            if not self.file_name.strip():
+                errs.append("Enter a PWL file path, or click Browse... to choose one")
+            elif self.file_parse_err and self.blank and not self.file_as_var and not self.vcsv_detected:
+                errs.append(self.file_parse_err)
         if not self.blank:
             prev_i, prev_t = None, None
             for i, p in enumerate(self.points):
                 ts, vs, tn = p["t"], p["v"], p["tNum"]
                 if not valid_cdf_val(ts, "t"):
                     t_rows.add(i)
-                    tlb = "\u0394t" if rel else "time"
-                    errs.append(f"Invalid {tlb} at #{i + 1}: '{ts}'")
+                    errs.append(f"Point #{i + 1}: {_explain_val_err(ts, 't', 'time step' if rel else 'time')}")
                 if not valid_cdf_val(vs, "v"):
                     v_rows.add(i)
-                    errs.append(f"Invalid voltage at #{i + 1}: '{vs}'")
+                    errs.append(f"Point #{i + 1}: {_explain_val_err(vs, 'v', 'voltage')}")
                 if tn is not None:
                     if rel:
-                        if tn < -ulp_eps(tn):
+                        if vpwlf:
+                            if i >= 1:
+                                if tn < -ulp_eps(tn):
+                                    t_rows.add(i)
+                                    segs.append((i - 1, i))
+                                    has_rel_bad = True
+                                    errs.append(f"Point #{i + 1} time step ({ts}) must be > 0 in Relative Time mode")
+                                elif abs(tn) <= ulp_eps(tn):
+                                    t_rows.add(i)
+                                    segs.append((i - 1, i))
+                                    has_rel_bad = True
+                                    errs.append(f"Point #{i + 1} time step cannot be 0 \u2014 .pwl files need steps > 0")
+                        elif tn < -ulp_eps(tn):
                             t_rows.add(i)
                             if i > 0:
                                 segs.append((i - 1, i))
-                            errs.append(f"Negative \u0394t at #{i + 1}: '{ts}' (abstime=0 requires \u0394t >= 0)")
+                            errs.append(f"Point #{i + 1} time step ({ts}) cannot be negative in Relative Time mode")
                     else:
                         if tn < -ulp_eps(tn):
                             has_neg = True
-                        if prev_t is not None and tn < prev_t - ulp_eps(tn, prev_t):
-                            segs.append((prev_i, i))
-                            t_rows.update((prev_i, i))
-                            errs.append(f"Non-monotonic time: #{prev_i + 1} ({self.points[prev_i]['t']}) > #{i + 1} ({ts})")
+                        if prev_t is not None:
+                            eps = ulp_eps(tn, prev_t)
+                            if tn < prev_t - eps:
+                                segs.append((prev_i, i))
+                                t_rows.update((prev_i, i))
+                                has_inv = True
+                                errs.append(f"Point #{i + 1} time ({ts}) is earlier than #{prev_i + 1} ({self.points[prev_i]['t']}) \u2014 times must increase")
+                            elif vpwlf and abs(tn - prev_t) <= eps:
+                                segs.append((prev_i, i))
+                                t_rows.update((prev_i, i))
+                                has_dup = True
+                                errs.append(f"Point #{i + 1} has the same time as #{prev_i + 1} ({ts}) \u2014 .pwl files need strictly increasing times")
                         prev_i, prev_t = i, tn
 
         bad_m, m_errs, sym_m = validate_mods(self.mods)
@@ -2509,14 +3198,14 @@ class VPWLEditorWindow(Gtk.Window):
         if errs:
             extra = f" (+{len(errs) - 1} more)" if len(errs) > 1 else ""
             self.err_lbl.set_text(f"\u26a0 {errs[0]}{extra}")
-            show_fix = bool(segs) and not rel
-            self.sort_fix_b.set_visible(show_fix)
-            self.shift_fix_b.set_visible(show_fix)
+            self.sort_fix_b.set_visible(bool(has_inv) and not rel)
+            self.shift_fix_b.set_visible(bool(has_inv or has_dup or has_rel_bad))
             self.err_bar.show()
         else:
             self.err_bar.hide()
-        self.apply_b.set_sensitive(not errs)
-        self.ok_b.set_sensitive(not errs)
+        vcsv_lock = vpwlf and self.vcsv_detected and not self.file_as_var
+        self.apply_b.set_sensitive((not errs) and (not vcsv_lock))
+        self.ok_b.set_sensitive((not errs) and (not vcsv_lock))
         self.raw_b.set_sensitive(not errs)
 
     def _sync_micro(self):
@@ -2540,11 +3229,14 @@ class VPWLEditorWindow(Gtk.Window):
                 en.set_text(val)
             self._cls(en, "sym" if sym else (), () if sym else "sym")
 
-    def sync_views(self):
-        self._revalidate()
+    def _rebuild_store(self):
+        prev_busy = self._busy
         self._busy = True
         try:
             self._t_col.set_title("\u0394t (Rel)" if self.is_rel_time() else "Time")
+            bulk = len(self.points) > 100
+            if bulk:
+                self.tree.set_model(None)
             self.store.clear()
             p = self.pal
             for i, pt in enumerate(self.points):
@@ -2553,12 +3245,357 @@ class VPWLEditorWindow(Gtk.Window):
                 tc = p["tv_err"] if i in self.bad_t_rows else (p["tv_sym"] if t_s else (p["tv_dim"] if not ts.strip() else p["tv_fg"]))
                 vc = p["tv_err"] if i in self.bad_v_rows else (p["tv_sym"] if v_s else p["tv_fg"])
                 self.store.append([str(i + 1), ts, vs, tc, vc, Pango.Style.ITALIC if t_s else Pango.Style.NORMAL, Pango.Style.ITALIC if v_s else Pango.Style.NORMAL, p["tv_err_bg"] if is_bad else p["tv_bg"]])
+            if bulk:
+                self.tree.set_model(self.store)
             if self.sel is not None and 0 <= self.sel < len(self.points):
                 self.tree.get_selection().select_path(Gtk.TreePath.new_from_indices([self.sel]))
+            self._store_dirty = False
+        finally:
+            self._busy = prev_busy
+
+    def _sync_file_ui(self):
+        vpwlf = self.is_vpwlf()
+        self.brand_lbl.set_text("VPWLF" if vpwlf else "VPWL")
+        if not vpwlf:
+            self.fbar.hide()
+            self.fwarn_bar.hide()
+            return
+        self.fbar.show()
+        prev_busy = self._busy
+        self._busy = True
+        try:
+            if self.file_entry.get_text() != self.file_name:
+                self.file_entry.set_text(self.file_name)
+        finally:
+            self._busy = prev_busy
+        self.file_reload_b.set_sensitive((not self.file_as_var) and bool(self.file_name.strip()))
+        if self.file_as_var:
+            self.fwarn_lbl.set_text("\u26a0 File Name is a design variable (file_as_var is ON) \u2014 click Use File Path to edit a .pwl file")
+            self.fwarn_btn.show()
+            self.fwarn_bar.show()
+        elif self.vcsv_detected:
+            self.fwarn_lbl.set_text("\u26a0 ViVA .vcsv file is read-only here \u2014 click Browse... for a .pwl file, or open Raw CDF...")
+            self.fwarn_btn.hide()
+            self.fwarn_bar.show()
+        else:
+            self.fwarn_bar.hide()
+
+    def _snapshot_path(self, abs_path):
+        if not abs_path:
+            return
+        key = os.path.abspath(abs_path)
+        if key in self._file_snapshots:
+            return
+        if os.path.isfile(key):
+            try:
+                with open(key, "rb") as f:
+                    self._file_snapshots[key] = (True, f.read())
+            except OSError:
+                self._file_snapshots[key] = (False, None)
+        else:
+            self._file_snapshots[key] = (False, None)
+
+    def _write_session_pwl(self, abs_path, pts):
+        key = os.path.abspath(abs_path)
+        self._snapshot_path(key)
+        cnt = write_pwl_file(key, pts)
+        if key not in self._written_paths:
+            self._written_paths.append(key)
+        return cnt
+
+    def _rollback_pwl_files(self):
+        if not self._written_paths:
+            return 0
+        restored = 0
+        for key in reversed(list(self._written_paths)):
+            existed, data = self._file_snapshots.get(key, (False, None))
+            try:
+                if existed and data is not None:
+                    _atomic_write_bytes(key, data)
+                elif not existed and os.path.isfile(key):
+                    os.unlink(key)
+                restored += 1
+            except OSError:
+                pass
+        self._written_paths.clear()
+        return restored
+
+    def _on_file_entry_changed(self, en):
+        if self._busy:
+            return
+        new_fn = en.get_text().strip()
+        if new_fn != self.file_name:
+            self.file_name = new_fn
+            self.vcsv_detected = False
+            self.file_parse_err = ""
+            self._sync_file_ui()
+            self._revalidate()
+
+    def _on_file_entry_activate(self, _en):
+        if not self.is_vpwlf():
+            return
+        if self.file_as_var:
+            self.status(f"Using design variable '{self.file_name}' (file_as_var is ON)")
+            return
+        resolved = resolve_pwl_path(self.file_name, self.cwd)
+        bn = os.path.basename(self.file_name) or self.file_name
+        if resolved and os.path.isfile(resolved):
+            self.status(f"File set to {bn} \u2014 click Reload to load it")
+        else:
+            self.status(f"New file target: {bn} (created on Apply or OK)")
+
+    def _disable_file_as_var(self, _b):
+        if not self.file_as_var:
+            return
+        self.file_as_var = False
+        if not self.file_name.strip() or (self.file_name.strip() == "pwlFile" and not os.path.isfile(resolve_pwl_path(self.file_name, self.cwd))):
+            if self.default_file:
+                self.file_name = self.default_file
+        self._sync_file_ui()
+        self._revalidate()
+        self.canvas.queue_draw()
+        self.status("File path mode enabled \u2014 edits will save to the .pwl file on Apply/OK")
+
+    def _make_pwl_dialog(self, title, action, ok_label):
+        dlg = Gtk.FileChooserDialog(title=title, transient_for=self, action=action)
+        dlg.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL, ok_label, Gtk.ResponseType.OK)
+        flt_pwl = Gtk.FileFilter()
+        flt_pwl.set_name("Spectre PWL files (*.pwl, *.txt, *.csv, *.dat)")
+        for pat in ("*.pwl", "*.PWL", "*.txt", "*.csv", "*.dat"):
+            flt_pwl.add_pattern(pat)
+        dlg.add_filter(flt_pwl)
+        flt_all = Gtk.FileFilter()
+        flt_all.set_name("All files (*)")
+        flt_all.add_pattern("*")
+        dlg.add_filter(flt_all)
+        start_dir = ""
+        if self.file_name.strip() and not self.file_as_var:
+            rp = resolve_pwl_path(self.file_name, self.cwd)
+            if rp:
+                cand = os.path.dirname(rp)
+                if os.path.isdir(cand):
+                    start_dir = cand
+        if not start_dir and self.cwd and os.path.isdir(self.cwd):
+            start_dir = self.cwd
+        if not start_dir:
+            start_dir = os.getcwd()
+        try:
+            dlg.set_current_folder(start_dir)
+        except Exception:
+            pass
+        return dlg
+
+    def _load_pts_from_file(self, path, push_hist=True, update_file_name=None):
+        resolved = resolve_pwl_path(path, self.cwd)
+        try:
+            pts, meta = read_pwl_file(resolved, self.max_p)
+        except PwlFileError as exc:
+            if exc.kind == "vcsv":
+                self.vcsv_detected = True
+                self.file_parse_err = ""
+                if update_file_name is not None:
+                    self.file_name = update_file_name
+                self._sync_file_ui()
+                self._revalidate()
+                self.canvas.queue_draw()
+                self.status(str(exc), "warn")
+                return False
+            self.status(str(exc), "err")
+            return False
+        if push_hist:
+            self.push_undo()
+        self.vcsv_detected = False
+        self.file_parse_err = ""
+        if update_file_name is not None:
+            self.file_name = update_file_name
+        if not pts:
+            self.points, self.blank, self.sel = [mk_pt("", "0"), mk_pt("", "0")], True, None
+            self.active_preset, self.preset_vals, self.pbar_open = None, {}, False
+            self._sync_pbar(rebuild=True)
+            self.sync_views()
+            self.canvas.auto_fit(True)
+            self.status(f"Loaded empty .pwl file ({os.path.basename(resolved)})", "warn")
+            return True
+        self.points, self.blank, self.sel = pts, False, 0
+        self.active_preset, self.preset_vals, self.pbar_open = None, {}, False
+        self._sync_pbar(rebuild=True)
+        self._set_unit(_pick_unit_idx([p["tNum"] for p in pts]), False)
+        self.sync_views()
+        self.canvas.auto_fit(False)
+        if meta.get("truncated"):
+            cap_note = "50-pt vpwl limit; use vpwlf for more" if not self.is_vpwlf() else f"{self.max_p}-pt limit"
+            self.status(f"Loaded first {len(pts)} of {meta['total_pairs']} pts from {os.path.basename(resolved)} ({cap_note})", "warn")
+        else:
+            hdr_note = " (skipped header)" if meta.get("skipped_header") else ""
+            self.status(f"Loaded {len(pts)} pts from {os.path.basename(resolved)}{hdr_note}", "ok")
+        return True
+
+    def _browse_pwl_file(self, _b):
+        dlg = self._make_pwl_dialog("Select or Create Spectre .pwl File", Gtk.FileChooserAction.SAVE, "Select")
+        dlg.set_do_overwrite_confirmation(False)
+        if self.file_name.strip() and not self.file_as_var:
+            rp = resolve_pwl_path(self.file_name, self.cwd)
+            if rp and os.path.isfile(rp):
+                dlg.set_filename(rp)
+            elif rp:
+                dlg.set_current_name(os.path.basename(rp))
+        resp = dlg.run()
+        chosen = dlg.get_filename() if resp == Gtk.ResponseType.OK else None
+        dlg.destroy()
+        if not chosen:
+            return
+        self.file_as_var = False
+        self.vcsv_detected = False
+        self.file_parse_err = ""
+        if os.path.isfile(chosen):
+            self._load_pts_from_file(chosen, push_hist=True, update_file_name=chosen)
+        else:
+            self.file_name = chosen
+            self._sync_file_ui()
+            self._revalidate()
+            self.canvas.queue_draw()
+            self.status(f"New file target: {os.path.basename(chosen)} (created on Apply or OK)")
+
+    def _reload_pwl_file(self, _b):
+        if self.file_as_var:
+            return self.status("File Name is a design variable \u2014 click Use File Path or Browse... first", "warn")
+        if not self.file_name.strip():
+            return self.status("Enter a PWL file path first", "warn")
+        self._load_pts_from_file(self.file_name, push_hist=True)
+
+    def _import_pwl_dialog(self):
+        dlg = self._make_pwl_dialog("Import Spectre .pwl File", Gtk.FileChooserAction.OPEN, "Import")
+        resp = dlg.run()
+        chosen = dlg.get_filename() if resp == Gtk.ResponseType.OK else None
+        dlg.destroy()
+        if chosen:
+            self.import_pwl_file(chosen)
+
+    def import_pwl_file(self, path):
+        """Import points from a .pwl file into current waveform (respects vpwl 50-pt cap & vpwlf 5000-pt cap)."""
+        resolved = resolve_pwl_path(path, self.cwd)
+        try:
+            pts, meta = read_pwl_file(resolved, self.max_p)
+        except PwlFileError as exc:
+            self.status(str(exc), "warn" if exc.kind == "vcsv" else "err")
+            return False
+        if not pts:
+            self.status(f"No waveform points found in {os.path.basename(resolved)}", "warn")
+            return False
+        self.push_undo()
+        self.file_parse_err = ""
+        self.points, self.blank, self.sel = pts, False, 0
+        self.active_preset, self.preset_vals, self.pbar_open = None, {}, False
+        self._sync_pbar(rebuild=True)
+        self._set_unit(_pick_unit_idx([p["tNum"] for p in pts]), False)
+        self.sync_views()
+        self.canvas.auto_fit(False)
+        if meta.get("truncated"):
+            cap_note = "50-pt vpwl limit; use vpwlf for more" if not self.is_vpwlf() else f"{self.max_p}-pt limit"
+            self.status(f"Imported first {len(pts)} of {meta['total_pairs']} pts from {os.path.basename(resolved)} ({cap_note})", "warn")
+        else:
+            self.status(f"Imported {len(pts)} pts from {os.path.basename(resolved)}", "ok")
+        return True
+
+    def _prep_export_pts(self):
+        """Prepare Spectre 25.1-valid strictly monotonic point list for .pwl export without mutating self.points."""
+        pts = [dict(p) for p in self.points[:self.max_p]]
+        if not pts:
+            return [], 0
+        rel = self.is_rel_time()
+        sc = self.uscale()
+        shifted = 0
+        if rel:
+            pos_dts = [p["tNum"] for i, p in enumerate(pts) if i > 0 and p["tNum"] is not None and p["tNum"] > 0]
+            span = sum(pos_dts) if pos_dts else sc * 10
+            for i in range(1, len(pts)):
+                tn = pts[i]["tNum"]
+                if tn is not None and tn <= ulp_eps(tn):
+                    step = max(1e-15, span * 1e-4, sc * 1e-3)
+                    ts, tn_f = _fmt_strict_t(step, 0.0, sc)
+                    pts[i]["t"], pts[i]["tNum"] = ts, tn_f
+                    shifted += 1
+        else:
+            nums = [p["tNum"] for p in pts if p["tNum"] is not None]
+            span = (max(nums) - min(nums)) if len(nums) >= 2 else (abs(nums[0]) if nums else sc)
+            prev_t = None
+            for i, p in enumerate(pts):
+                tn = p["tNum"]
+                if tn is None:
+                    continue
+                if prev_t is not None and tn <= prev_t + ulp_eps(tn, prev_t):
+                    step = max(1e-15, span * 1e-4, abs(prev_t) * 1e-6)
+                    delta = (prev_t - tn) + step
+                    cur_prev = prev_t
+                    for j in range(i, len(pts)):
+                        if pts[j]["tNum"] is not None:
+                            ntj = pts[j]["tNum"] + delta
+                            ts, tn_f = _fmt_strict_t(ntj, cur_prev, sc)
+                            pts[j]["t"], pts[j]["tNum"] = ts, tn_f
+                            cur_prev = tn_f
+                    shifted += 1
+                    tn = pts[i]["tNum"]
+                prev_t = tn
+        return pts, shifted
+
+    def _export_pwl_dialog(self):
+        if self.blank:
+            return self.status("Nothing to export \u2014 add points or choose a Preset first", "warn")
+        if not self._commit_micro(None):
+            return
+        self._revalidate()
+        if self.val_errs:
+            return self.status(f"Fix errors before exporting: {self.val_errs[0]}", "err")
+        dlg = self._make_pwl_dialog("Export Spectre .pwl File", Gtk.FileChooserAction.SAVE, "Export")
+        dlg.set_do_overwrite_confirmation(True)
+        if self.is_vpwlf() and self.file_name.strip() and not self.file_as_var:
+            def_name = os.path.basename(resolve_pwl_path(self.file_name, self.cwd))
+        else:
+            cl = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(self._inst_meta.get("cell", "wave")))
+            nm = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(self._inst_meta.get("name", "V0")))
+            def_name = f"{cl}_{nm}.pwl"
+        dlg.set_current_name(def_name or "waveform.pwl")
+        resp = dlg.run()
+        chosen = dlg.get_filename() if resp == Gtk.ResponseType.OK else None
+        dlg.destroy()
+        if chosen:
+            if not os.path.splitext(chosen)[1]:
+                chosen += ".pwl"
+            self.export_pwl_file(chosen)
+
+    def export_pwl_file(self, path):
+        """Write current waveform as a Spectre 25.1-compliant .pwl file."""
+        if self.blank:
+            self.status("Nothing to export \u2014 add points or choose a Preset first", "warn")
+            return False
+        exp_pts, shifted = self._prep_export_pts()
+        try:
+            cnt = write_pwl_file(resolve_pwl_path(path, self.cwd), exp_pts)
+        except PwlFileError as exc:
+            self.status(str(exc), "err")
+            return False
+        extra = f" (nudged {shifted} duplicate time(s) for Spectre)" if shifted else ""
+        self.status(f"Exported {cnt} pts to {os.path.basename(path)}{extra}", "ok")
+        return True
+
+    def sync_views(self):
+        self._revalidate()
+        self._busy = True
+        try:
+            if self.drw_open:
+                self._rebuild_store()
+            else:
+                self._store_dirty = True
             n = 0 if self.blank else len(self.points)
-            self.badge.set_text(f"{n}/{self.max_p} pts")
-            self._cls(self.badge, "b-lim" if n >= self.max_p else ("b-warn" if n >= int(self.max_p * 0.85) else ()), ("b-warn", "b-lim"))
+            if self.is_vpwlf():
+                self.badge.set_text(f"{n} pts (file)")
+                self._cls(self.badge, "b-warn" if n >= self.max_p else (), ("b-warn", "b-lim"))
+            else:
+                self.badge.set_text(f"{n}/{self.max_p} pts")
+                warn_thr = 45 if self.max_p == 50 else max(1, int(self.max_p * 0.9))
+                self._cls(self.badge, "b-lim" if n > self.max_p else ("b-warn" if n >= warn_thr else ()), ("b-warn", "b-lim"))
             self._sync_micro()
+            self._sync_file_ui()
         finally:
             self._busy = False
 
@@ -2603,9 +3640,67 @@ class VPWLEditorWindow(Gtk.Window):
                 out[k] = raw
         return out
 
-    def _load_state(self, inst, pts, mods, max_p=50, msg=None):
-        self.max_p = max(1, min(50, int(max_p or 50)))
-        self.points = [mk_pt(p.get("t", ""), p.get("v", "0"), p.get("tNum"), p.get("vNum")) for p in pts[:self.max_p]] or [mk_pt("", "0"), mk_pt("", "0")]
+    def _load_state(self, inst, pts, mods, max_p=50, msg=None, kind="vpwl", file_name="", file_as_var=False, cwd="", default_file=""):
+        self.kind = "vpwlf" if str(kind or "vpwl").strip().lower() == "vpwlf" else "vpwl"
+        self._inst_meta = dict(inst or {})
+        vpwlf = self.is_vpwlf()
+        if vpwlf:
+            self.max_p = VPWLF_CAP if (max_p is None or int(max_p) <= 0) else max(2, min(VPWLF_CAP, int(max_p)))
+        else:
+            self.max_p = max(1, min(50, int(max_p or 50)))
+        self.cwd = str(cwd or "")
+        self.default_file = str(default_file or "")
+        self.file_as_var = bool(file_as_var) if vpwlf else False
+        self.vcsv_detected = False
+        self.file_parse_err = ""
+        self._file_snapshots = {}
+        self._written_paths = []
+        self.orig_file_path, self.orig_file_existed, self.orig_file_bytes = "", False, None
+        load_msg, load_lvl = msg, "info"
+
+        if vpwlf:
+            raw_fn = str(file_name or "").strip()
+            if not self.file_as_var and (not raw_fn or (raw_fn == "pwlFile" and not os.path.isfile(resolve_pwl_path(raw_fn, self.cwd)))):
+                self.file_name = self.default_file or os.path.join(self.cwd or os.getcwd(), "pwl_wave.pwl")
+            else:
+                self.file_name = raw_fn
+            resolved = resolve_pwl_path(self.file_name, self.cwd) if (self.file_name and not self.file_as_var) else ""
+            if resolved:
+                self.orig_file_path = os.path.abspath(resolved)
+                self._snapshot_path(self.orig_file_path)
+                self.orig_file_existed, self.orig_file_bytes = self._file_snapshots.get(self.orig_file_path, (False, None))
+            if pts:
+                self.points = [mk_pt(p.get("t", ""), p.get("v", "0"), p.get("tNum"), p.get("vNum")) for p in pts[:self.max_p]]
+            elif not self.file_as_var and resolved and os.path.isfile(resolved):
+                try:
+                    fpts, meta = read_pwl_file(resolved, self.max_p)
+                    self.points = fpts or [mk_pt("", "0"), mk_pt("", "0")]
+                    if not load_msg:
+                        if meta.get("truncated"):
+                            load_msg, load_lvl = f"Loaded first {len(fpts)} of {meta['total_pairs']} pts from {os.path.basename(resolved)} ({self.max_p}-pt limit)", "warn"
+                        elif fpts:
+                            load_msg = f"Loaded {len(fpts)} pts from {os.path.basename(resolved)}"
+                        else:
+                            load_msg, load_lvl = f"File '{os.path.basename(resolved)}' is empty \u2014 click canvas or choose a Preset", "warn"
+                except PwlFileError as exc:
+                    self.points = [mk_pt("", "0"), mk_pt("", "0")]
+                    if exc.kind == "vcsv":
+                        self.vcsv_detected = True
+                        load_msg, load_lvl = str(exc), "warn"
+                    else:
+                        self.file_parse_err = str(exc)
+                        load_msg, load_lvl = str(exc), "err"
+            else:
+                self.points = [mk_pt("", "0"), mk_pt("", "0")]
+                if not load_msg:
+                    if self.file_as_var:
+                        load_msg, load_lvl = f"Using design variable '{self.file_name}' \u2014 click Use File Path or Browse...", "warn"
+                    else:
+                        load_msg = f"New file ({os.path.basename(self.file_name)}) \u2014 click canvas or choose a Preset"
+        else:
+            self.file_name = ""
+            self.points = [mk_pt(p.get("t", ""), p.get("v", "0"), p.get("tNum"), p.get("vNum")) for p in pts[:self.max_p]] or [mk_pt("", "0"), mk_pt("", "0")]
+
         self.blank, self.mods = is_blank(self.points), self._norm_loaded_mods(mods)
         self.sel = 0 if (self.points and not self.blank) else None
         self.active_preset, self.preset_vals, self.pbar_open = None, {}, False
@@ -2627,29 +3722,29 @@ class VPWLEditorWindow(Gtk.Window):
         nm, lb, cl = str(inst.get("name", "V0")), str(inst.get("lib", "")), str(inst.get("cell", ""))
         ctx = f"{nm} ({lb}/{cl})" if (lb or cl) else nm
         self.inst_lbl.set_text(ctx)
-        self.set_title(f"VPWL Visual Editor \u2014 {ctx}")
+        self.set_title(f"{'VPWLF' if vpwlf else 'VPWL'} Visual Editor \u2014 {ctx}")
         self._sync_mods()
         self.sync_views()
         self.canvas.auto_fit(True)
         if self.val_errs:
-            hint = " \u2014 click Auto-Shift or Sort t" if (self.bad_segs and not self.is_rel_time()) else ""
-            self.status(f"{self.val_errs[0]}{hint}", "err")
+            self.status(self.val_errs[0], "err")
         elif self.has_neg:
-            self.status("Note: t < 0 (Spectre starts at t=0 unless shifted by td)", "warn")
+            self.status("Note: negative times occur before t = 0 unless delayed by td", "warn")
         else:
-            self.status(msg or (f"Loaded {nm} (blank vpwl)" if self.blank else self.HINT))
+            self.status(load_msg or (f"Loaded {nm} (empty waveform)" if self.blank else self.HINT), load_lvl)
 
     def sel_pt(self, idx):
         self.sel = idx if (idx is not None and 0 <= idx < len(self.points)) else None
         self._busy = True
         try:
-            s = self.tree.get_selection()
-            if self.sel is None:
-                s.unselect_all()
-            else:
-                p = Gtk.TreePath.new_from_indices([self.sel])
-                s.select_path(p)
-                self.tree.scroll_to_cell(p, None, False, 0, 0)
+            if self.drw_open and not self._store_dirty:
+                s = self.tree.get_selection()
+                if self.sel is None:
+                    s.unselect_all()
+                elif self.sel < len(self.store):
+                    p = Gtk.TreePath.new_from_indices([self.sel])
+                    s.select_path(p)
+                    self.tree.scroll_to_cell(p, None, False, 0, 0)
             self._sync_micro()
         finally:
             self._busy = False
@@ -2657,8 +3752,10 @@ class VPWLEditorWindow(Gtk.Window):
 
     def ins_pt(self, tv, vv):
         if not self.blank and len(self.points) >= self.max_p:
-            return self.status(f"Max {self.max_p} pairs reached", "warn")
+            msg = f"Limit of {self.max_p} points reached" if self.is_vpwlf() else "Limit of 50 points reached for vpwl (use vpwlf for more)"
+            return self.status(msg, "warn")
         self.push_undo()
+        self.file_parse_err = ""
         sc = self.uscale()
         if self.blank:
             pt = mk_pt(fmt_eng(tv, pref=sc), fmt_eng(vv), tv, vv)
@@ -2699,7 +3796,7 @@ class VPWLEditorWindow(Gtk.Window):
             return
         pt = self.points[self.sel]
         if (dt and pt["tNum"] is None) or (dv and pt["vNum"] is None):
-            return self.status("Cannot nudge symbolic point", "warn")
+            return self.status("Can't nudge a variable point \u2014 edit its t or V box above", "warn")
         i = self.sel
         tn = pt["tNum"] + dt if dt else pt["tNum"]
         if dt:
@@ -2720,7 +3817,7 @@ class VPWLEditorWindow(Gtk.Window):
         if self.blank or not (0 <= idx < len(self.points)):
             return
         if len(self.points) <= 1:
-            return self.status("Min 1 pair required", "warn")
+            return self.status("At least 1 point is required \u2014 cannot delete the last point", "warn")
         self.push_undo()
         self.points.pop(idx)
         self.sel = min(idx, len(self.points) - 1)
@@ -2736,13 +3833,13 @@ class VPWLEditorWindow(Gtk.Window):
             self._busy = True
             self._sync_micro()
             self._busy = False
-            self.status(f"Invalid time '{t}': use SI number (10n, 1.5s) or expression (t_rise)", "err")
+            self.status(_explain_val_err(t, "t", "time step" if self.is_rel_time() else "time"), "err")
             return False
         if v is not None and not valid_cdf_val(v, "v"):
             self._busy = True
             self._sync_micro()
             self._busy = False
-            self.status(f"Invalid voltage '{v}': use SI number (1.8, -500m) or expression (vdd)", "err")
+            self.status(_explain_val_err(v, "v", "voltage"), "err")
             return False
         nt = norm_cdf(t, "t") if t is not None else pt["t"]
         nv = (norm_cdf(v, "v") or "0") if v is not None else pt["v"]
@@ -2765,7 +3862,7 @@ class VPWLEditorWindow(Gtk.Window):
         if t_chg and new_t is not None and not self.blank:
             if rel:
                 if new_t < -ulp_eps(new_t):
-                    msg, lvl = f"Negative \u0394t at #{idx + 1}: abstime=0 requires \u0394t >= 0", "err"
+                    msg, lvl = f"Point #{idx + 1} time step cannot be negative in Relative Time mode", "err"
             else:
                 pi = next((j for j in range(idx - 1, -1, -1) if self.points[j]["tNum"] is not None), None)
                 ni = next((j for j in range(idx + 1, len(self.points)) if self.points[j]["tNum"] is not None), None)
@@ -2779,17 +3876,17 @@ class VPWLEditorWindow(Gtk.Window):
                             ntj = self.points[j]["tNum"] + delta
                             self.points[j]["tNum"], self.points[j]["t"] = ntj, fmt_eng(ntj, pref=sc)
                             shifted += 1
-                    rng_s = f"#{idx + 2}" if shifted == 1 else f"#{idx + 2}..#{len(self.points)}"
-                    msg = f"Auto-shifted {rng_s} by +{fmt_eng(delta, 's')} to keep time monotonic (Ctrl+Z to undo)"
+                    rng_s = f"#{idx + 2}" if shifted == 1 else f"#{idx + 2} to #{len(self.points)}"
+                    msg = f"Shifted {rng_s} by +{fmt_eng(delta, 's')} so times stay increasing (Ctrl+Z undo)"
                 elif pi is not None and new_t < self.points[pi]["tNum"] - ulp_eps(new_t, self.points[pi]["tNum"]):
                     # Auto-sort chronologically while tracking edited point selection
                     n_idx = [j for j, p in enumerate(self.points) if p["tNum"] is not None]
                     for slot, sp in zip(n_idx, sorted((self.points[j] for j in n_idx), key=lambda p: p["tNum"])):
                         self.points[slot] = sp
                     self.sel = self.points.index(pt)
-                    msg = f"Time earlier than #{pi + 1} \u2014 auto-sorted points by time (Ctrl+Z to undo)"
+                    msg = f"Earlier than #{pi + 1} \u2014 sorted points by time (Ctrl+Z to undo)"
                 if new_t < -ulp_eps(new_t):
-                    msg, lvl = "Note: t < 0 (Spectre starts at t=0 unless shifted by td)", "warn"
+                    msg, lvl = "Note: negative times occur before t = 0 unless delayed by td", "warn"
 
         self.sync_views()
         self.canvas.ensure_visible()
@@ -2797,30 +3894,59 @@ class VPWLEditorWindow(Gtk.Window):
         return True
 
     def _auto_shift_all(self, _b):
-        if self.blank or len(self.points) < 2 or self.is_rel_time():
+        if self.blank or len(self.points) < 2:
+            return
+        rel = self.is_rel_time()
+        vpwlf = self.is_vpwlf()
+        if rel and not vpwlf:
             return
         self.push_undo()
-        sc, prev_t, shifted = self.uscale(), None, 0
-        for i, p in enumerate(self.points):
-            tn = p["tNum"]
-            if tn is None:
-                continue
-            if prev_t is not None and tn < prev_t - ulp_eps(tn, prev_t):
-                delta = prev_t - tn
-                for j in range(i, len(self.points)):
-                    if self.points[j]["tNum"] is not None:
-                        ntj = self.points[j]["tNum"] + delta
-                        self.points[j]["tNum"], self.points[j]["t"] = ntj, fmt_eng(ntj, pref=sc)
-                shifted += 1
+        sc, shifted = self.uscale(), 0
+        if rel:
+            pos_dts = [p["tNum"] for i, p in enumerate(self.points) if i > 0 and p["tNum"] is not None and p["tNum"] > 0]
+            span = sum(pos_dts) if pos_dts else sc * 10
+            for i in range(1, len(self.points)):
+                tn = self.points[i]["tNum"]
+                if tn is not None and tn <= ulp_eps(tn):
+                    step = max(1e-15, span * 1e-4, sc * 1e-3)
+                    ts, tn_f = _fmt_strict_t(step, 0.0, sc)
+                    self.points[i]["t"], self.points[i]["tNum"] = ts, tn_f
+                    shifted += 1
+        else:
+            nums = [p["tNum"] for p in self.points if p["tNum"] is not None]
+            span = (max(nums) - min(nums)) if len(nums) >= 2 else (abs(nums[0]) if nums else sc)
+            prev_t = None
+            for i, p in enumerate(self.points):
                 tn = p["tNum"]
-            prev_t = tn
+                if tn is None:
+                    continue
+                if prev_t is not None:
+                    eps = ulp_eps(tn, prev_t)
+                    bad_step = (tn <= prev_t + eps) if vpwlf else (tn < prev_t - eps)
+                    if bad_step:
+                        step = max(1e-15, span * 1e-4, abs(prev_t) * 1e-6) if vpwlf else 0.0
+                        delta = (prev_t - tn) + step
+                        cur_prev = prev_t
+                        for j in range(i, len(self.points)):
+                            if self.points[j]["tNum"] is not None:
+                                ntj = self.points[j]["tNum"] + delta
+                                if vpwlf:
+                                    ts, tn_f = _fmt_strict_t(ntj, cur_prev, sc)
+                                    self.points[j]["t"], self.points[j]["tNum"] = ts, tn_f
+                                    cur_prev = tn_f
+                                else:
+                                    self.points[j]["tNum"], self.points[j]["t"] = ntj, fmt_eng(ntj, pref=sc)
+                        shifted += 1
+                        tn = p["tNum"]
+                prev_t = tn
         self.sync_views()
         self.canvas.auto_fit(False)
         if shifted:
-            neg = " \u00b7 Note: t<0 starts at 0 in Spectre" if self.has_neg else ""
-            self.status(f"Auto-shifted {shifted} non-monotonic transition(s){neg}", "warn" if self.has_neg else "ok")
+            neg = " \u00b7 Note: negative times start at t = 0 unless delayed by td" if (self.has_neg and not rel) else ""
+            kind_s = "invalid time step(s)" if rel else ("duplicate or out-of-order time(s)" if vpwlf else "out-of-order time(s)")
+            self.status(f"Fixed {shifted} {kind_s} by shifting later points{neg}", "warn" if (self.has_neg and not rel) else "ok")
         else:
-            self.status("Times already monotonic")
+            self.status("All times are already strictly increasing" if vpwlf else "All times are already in order")
 
     def _commit_micro(self, _w):
         if not self._busy and not self.blank and self.sel is not None:
@@ -2838,7 +3964,8 @@ class VPWLEditorWindow(Gtk.Window):
 
     def _add_pt(self, _b):
         if not self.blank and len(self.points) >= self.max_p:
-            return self.status(f"Max {self.max_p} pairs reached", "warn")
+            msg = f"Limit of {self.max_p} points reached" if self.is_vpwlf() else "Limit of 50 points reached for vpwl (use vpwlf for more)"
+            return self.status(msg, "warn")
         self.push_undo()
         sc = self.uscale()
         if self.blank or not self.points:
@@ -2860,7 +3987,7 @@ class VPWLEditorWindow(Gtk.Window):
 
     def _sort_pts(self, _b):
         if self.is_rel_time():
-            return self.status("Sort applies to Absolute time mode (abstime=1/default)", "warn")
+            return self.status("Sort only works in Absolute Time mode (abstime = 1 or default)", "warn")
         if not self.blank and len(self.points) >= 2:
             self.push_undo()
             ni = [i for i, p in enumerate(self.points) if p["tNum"] is not None]
@@ -2868,7 +3995,7 @@ class VPWLEditorWindow(Gtk.Window):
                 self.points[s] = pt
             self.sync_views()
             self.canvas.auto_fit(False)
-            self.status("Sorted points by time (Ctrl+Z to undo)", "ok")
+            self.status("Sorted points from earliest to latest (Ctrl+Z to undo)", "ok")
 
     def _set_unit(self, idx, rescale=True):
         self.uidx = max(0, min(len(UNITS) - 1, idx))
@@ -2891,6 +4018,19 @@ class VPWLEditorWindow(Gtk.Window):
         self._set_unit(idx, True)
         self.status(f"Unit: {UNITS[idx][0]}")
 
+    def _preset_field_ui(self, pkey, fk, fsp, ftip):
+        if not self.is_vpwlf():
+            return fsp, ftip
+        ov = {
+            ("xo", "cycles"): (4, "Number of cycles (3 to 500 in vpwlf)"),
+            ("ring", "cycles"): (4, "Number of ringing cycles (2 to 500 in vpwlf)"),
+            ("chirp", "cycles"): (4, "Number of swept cycles (3 to 500 in vpwlf)"),
+            ("stair", "steps"): (4, "Number of voltage levels (2 to 500 in vpwlf, up to 5000 pts)"),
+            ("bits", "bits"): (14, "Sequence of 0s and 1s (up to 2000 bits in vpwlf; spaces allowed)"),
+            ("dither", "n"): (4, "Number of clock steps (4 to 1000 in vpwlf, up to 5000 pts)"),
+        }
+        return ov.get((pkey, fk), (fsp, ftip))
+
     def _sync_pbar(self, rebuild=False):
         if not self.active_preset or self.active_preset not in PRESET_BY_KEY:
             for ch in list(self.pbar.get_children()):
@@ -2901,12 +4041,13 @@ class VPWLEditorWindow(Gtk.Window):
             self.pgear_b.hide()
             return
         spec = PRESET_BY_KEY[self.active_preset]
-        if rebuild or self._pbar_key != self.active_preset:
+        pkey_tag = (self.active_preset, self.kind)
+        if rebuild or self._pbar_key != pkey_tag:
             for ch in list(self.pbar.get_children()):
                 self.pbar.remove(ch)
                 ch.destroy()
             self._p_widgets = {}
-            self._pbar_key = self.active_preset
+            self._pbar_key = pkey_tag
             tbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=3)
             tag = self._cls(Gtk.Label(label=spec["short"]), "ptag")
             tbox.pack_start(tag, False, False, 0)
@@ -2915,11 +4056,12 @@ class VPWLEditorWindow(Gtk.Window):
             tbox.pack_start(self._pbar_q, False, False, 0)
             self.pbar.pack_start(tbox, False, False, 0)
             for fk, flb, fdef, ft, fsp, ftip in spec["fields"]:
+                ui_sp, ui_tip = self._preset_field_ui(self.active_preset, fk, fsp, ftip)
                 fg = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
                 leb = Gtk.EventBox(visible_window=False, above_child=True)
                 lb = self._cls(Gtk.Label(label=flb), ("plbl", "mono"))
                 leb.add(lb)
-                self.help.attach(leb, f"{spec['short']} \u2014 {flb}", f"{ftip}\nDefault: {fdef}")
+                self.help.attach(leb, f"{spec['short']} \u2014 {flb}", f"{ui_tip}\nDefault: {fdef}")
                 fg.pack_start(leb, False, False, 0)
                 val = str(self.preset_vals.get(fk, fdef))
                 if ft == "choice":
@@ -2929,12 +4071,12 @@ class VPWLEditorWindow(Gtk.Window):
                     w.set_active_id(val if val in fsp else fdef)
                     w.connect("changed", lambda _c: self._on_pbar_change(True))
                 else:
-                    w = Gtk.Entry(width_chars=fsp, max_width_chars=fsp)
+                    w = Gtk.Entry(width_chars=ui_sp, max_width_chars=ui_sp)
                     w.set_text(val)
                     w.connect("activate", lambda _e: self._on_pbar_change(True))
                     w.connect("focus-out-event", lambda _e, _ev: self._on_pbar_change(False) or False)
                     w.connect("changed", lambda e: self._cls(e, (), "perr"))
-                self.help.attach(w, f"{spec['short']} \u2014 {flb}", f"{ftip}\nDefault: {fdef}")
+                self.help.attach(w, f"{spec['short']} \u2014 {flb}", f"{ui_tip}\nDefault: {fdef}")
                 fg.pack_start(w, False, False, 0)
                 self.pbar.pack_start(fg, False, False, 1)
                 self._p_widgets[fk] = w
@@ -2980,7 +4122,7 @@ class VPWLEditorWindow(Gtk.Window):
     def _reopen_pbar(self, _b):
         if self.active_preset:
             self.pbar_open = True
-            self._sync_pbar(rebuild=(self._pbar_key != self.active_preset))
+            self._sync_pbar(rebuild=(self._pbar_key != (self.active_preset, self.kind)))
 
     def _on_pbar_change(self, force):
         if self._busy or not self.active_preset:
@@ -2995,12 +4137,13 @@ class VPWLEditorWindow(Gtk.Window):
         spec = PRESET_BY_KEY[key]
         pvals = {**preset_defaults(key), **(vals or {})}
         try:
-            pts, edgetype, note = gen_preset(key, pvals, self.max_p)
+            pts, edgetype, note = gen_preset(key, pvals, self.max_p, strict_mono=self.is_vpwlf())
         except PresetError as exc:
             for fk, w in self._p_widgets.items():
                 if isinstance(w, Gtk.Entry):
                     self._cls(w, "perr" if fk in exc.bad_keys else (), () if fk in exc.bad_keys else "perr")
-            self.status(f"{spec['short']}: {exc}", "err")
+            msg = str(exc) if self.pbar_open else f"{spec['short']}: {exc}"
+            self.status(msg, "err")
             return False
         if push_hist:
             self.push_undo()
@@ -3010,17 +4153,22 @@ class VPWLEditorWindow(Gtk.Window):
             for idx_p, pt in enumerate(pts):
                 tn = pt["tNum"] or 0.0
                 dt = tn if idx_p == 0 else max(0.0, tn - prev_t)
-                ts = fmt_eng(dt, pref=pref, prec=5)
-                rpts.append(mk_pt(ts, pt["v"], parse_eng(ts, "t"), pt["vNum"]))
+                if self.is_vpwlf() and idx_p >= 1 and dt <= ulp_eps(dt):
+                    ts, dtn = _fmt_strict_t(max(1e-15, pref * 1e-3), 0.0, pref)
+                else:
+                    ts = fmt_eng(dt, pref=pref, prec=6)
+                    dtn = parse_eng(ts, "t")
+                rpts.append(mk_pt(ts, pt["v"], dtn, pt["vNum"]))
                 prev_t = tn
             pts = rpts
+        self.file_parse_err = ""
         self.points, self.blank, self.sel = pts, False, 0
         self.mods["edgetype"] = edgetype
         self.active_preset, self.preset_vals = key, dict(pvals)
         if open_bar:
             self.pbar_open = True
         self._set_unit(_pick_unit_idx([c[0] for c in self.canvas._coords()] if self.is_rel_time() else [p["tNum"] for p in pts]), False)
-        self._sync_pbar(rebuild=(self._pbar_key != key))
+        self._sync_pbar(rebuild=(self._pbar_key != (key, self.kind)))
         self._sync_mods()
         self.sync_views()
         self.canvas.auto_fit(False)
@@ -3042,7 +4190,7 @@ class VPWLEditorWindow(Gtk.Window):
             self._sync_mods()
             self.sync_views()
             self.canvas.auto_fit(False)
-            self.status("Cleared to 2-pt baseline (0/0, 10n/0)")
+            self.status("Reset to 2-point baseline (0 s / 0 V, 10 ns / 0 V)")
             return
         if key == self.active_preset and not self.pbar_open:
             self._reopen_pbar(None)
@@ -3063,23 +4211,26 @@ class VPWLEditorWindow(Gtk.Window):
             else:
                 self._revalidate()
                 self.canvas.queue_draw()
+            if self.val_errs:
+                self.status(self.val_errs[0], "err")
+            elif self._status_lvl == "err":
+                self.status(self.HINT, "info")
 
     def _commit(self, cmd):
         if not self._commit_micro(None):
             if cmd == "switch_raw_cdf":
-                self.status("Fix errors before switching to Raw CDF", "err")
+                self.status("Fix the highlighted error before switching to Raw CDF", "err")
             return
         if self.active_preset and self.pbar_open:
             pvals = self._read_pbar_vals()
             if pvals != self.preset_vals and not self._apply_preset(self.active_preset, pvals, open_bar=True, push_hist=True):
                 if cmd == "switch_raw_cdf":
-                    self.status("Fix errors before switching to Raw CDF", "err")
+                    self.status("Fix the highlighted error before switching to Raw CDF", "err")
                 return
         self._revalidate()
         if self.val_errs:
-            msg = "Fix errors before switching to Raw CDF" if cmd == "switch_raw_cdf" else f"Cannot {cmd}: {self.val_errs[0]}"
+            msg = "Fix the highlighted error before switching to Raw CDF" if cmd == "switch_raw_cdf" else f"Fix error first: {self.val_errs[0]}"
             return self.status(msg, "err")
-        pts = [{"t": norm_cdf(p["t"], "t"), "v": norm_cdf(p["v"], "v") or "0"} for p in self.points[:self.max_p]] or [{"t": "0", "v": "0"}]
         is_nrc = self.mods.get("pwlfilter", "").strip() == "nrc"
         mods = {}
         for k in MODS:
@@ -3093,20 +4244,59 @@ class VPWLEditorWindow(Gtk.Window):
             else:
                 mods[k] = norm_cdf(raw, kind)
         pos = self._get_outer_pos() if cmd == "switch_raw_cdf" else None
+
+        if self.is_vpwlf():
+            fn = self.file_name.strip()
+            if not fn:
+                return self.status("Enter a PWL file path first, or click Browse...", "err")
+            wrote_cnt = 0
+            if not self.file_as_var and not self.vcsv_detected:
+                if self.blank:
+                    if cmd != "switch_raw_cdf":
+                        return self.status("Add at least 1 point or choose a Preset before saving", "err")
+                else:
+                    abs_path = resolve_pwl_path(fn, self.cwd)
+                    try:
+                        wrote_cnt = self._write_session_pwl(abs_path, self.points[:self.max_p])
+                    except PwlFileError as exc:
+                        return self.status(str(exc), "err")
+            elif self.vcsv_detected and not self.file_as_var and cmd != "switch_raw_cdf":
+                return self.status("ViVA .vcsv files are read-only here \u2014 Browse a .pwl file or open Raw CDF", "warn")
+            wcmd = {"apply": "apply_file", "ok": "ok_file", "switch_raw_cdf": "switch_raw_cdf_file"}[cmd]
+            wire = sexpr_file(wcmd, fn, self.file_as_var, mods, pos=pos)
+            if self.demo:
+                if cmd == "switch_raw_cdf":
+                    self._emit(wire)
+                    return self.status(f"[Demo] {wcmd} ({wrote_cnt} pts -> {os.path.basename(fn)})", "ok")
+                return self.status(f"[Demo] {cmd.upper()} ({wrote_cnt} pts -> {os.path.basename(fn)})", "ok")
+            self._emit(wire)
+            if cmd == "switch_raw_cdf":
+                self.status("Applying & switching to Raw CDF...")
+            elif self.file_as_var:
+                self.status(f"{'Saving' if cmd == 'ok' else 'Applying'} design variable '{fn}'...")
+            else:
+                self.status(f"Saved {wrote_cnt} pts to {os.path.basename(fn)} \u00b7 updating Virtuoso...")
+            return
+
+        pts = [{"t": norm_cdf(p["t"], "t"), "v": norm_cdf(p["v"], "v") or "0"} for p in self.points[:self.max_p]] or [{"t": "0", "v": "0"}]
         if self.demo:
             if cmd == "switch_raw_cdf":
                 self._emit(sexpr(cmd, pts, mods, pos=pos))
-                return self.status(f"[Demo] Apply & switch to Raw CDF ({len(pts)} pairs)", "ok")
-            return self.status(f"[Demo] {cmd.upper()} ({len(pts)} pairs)", "ok")
+                return self.status(f"[Demo] Apply & switch to Raw CDF ({len(pts)} points)", "ok")
+            return self.status(f"[Demo] {cmd.upper()} ({len(pts)} points)", "ok")
         self._emit(sexpr(cmd, pts, mods, pos=pos))
-        self.status("Applying & switching to Raw CDF..." if cmd == "switch_raw_cdf" else f"{'Committing' if cmd == 'ok' else 'Applying'} {len(pts)} pairs...")
+        self.status("Applying & switching to Raw CDF..." if cmd == "switch_raw_cdf" else f"{'Saving' if cmd == 'ok' else 'Applying'} {len(pts)} points...")
 
     def _act(self, cmd):
         if cmd == "cancel":
+            if self.is_vpwlf():
+                self._rollback_pwl_files()
             if not self.demo:
                 self._emit('("cancel")')
                 self._emit_closed()
             return self._shutdown()
+        if cmd == "revert" and self.is_vpwlf():
+            self._rollback_pwl_files()
         if self.demo:
             if cmd == "revert" and self._init_s:
                 self.push_undo()
@@ -3154,7 +4344,7 @@ class VPWLEditorWindow(Gtk.Window):
             self._watch = GLib.io_add_watch(self._fd, GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, self._on_stdin)
             GLib.idle_add(lambda: (self._read_stdin() and False))
         except Exception as exc:
-            self.status(f"IPC warning: {exc}", "warn")
+            self.status(f"Connection warning: {exc}", "warn")
 
     def _read_stdin(self):
         if self._fd is None:
@@ -3195,14 +4385,24 @@ class VPWLEditorWindow(Gtk.Window):
         try:
             msg = json.loads(line)
         except Exception as exc:
-            return self.status(f"IPC error: {exc}", "err")
+            return self.status(f"Communication error with Virtuoso: {exc}", "err")
         if not isinstance(msg, dict):
             return
         cmd = msg.get("cmd", "")
         if cmd == "load_inst":
             if "theme" in msg:
                 self.apply_theme(msg.get("theme"))
-            self._load_state(msg.get("instance") or {}, msg.get("points") or [], msg.get("modifiers") or {}, msg.get("maxPairs", 50))
+            self._load_state(
+                msg.get("instance") or {},
+                msg.get("points") or [],
+                msg.get("modifiers") or {},
+                msg.get("maxPairs", 50),
+                kind=msg.get("kind", "vpwl"),
+                file_name=msg.get("fileName", ""),
+                file_as_var=bool(msg.get("fileAsVar", False)),
+                cwd=msg.get("cwd", ""),
+                default_file=msg.get("defaultFile", ""),
+            )
             if "pos" in msg:
                 self._apply_outer_pos(msg.get("pos"))
             if not self._shown:
@@ -3214,7 +4414,7 @@ class VPWLEditorWindow(Gtk.Window):
         elif cmd == "status":
             ok = bool(msg.get("ok", True))
             self.status(str(msg.get("message", "")) or ("OK" if ok else "Failed"), "ok" if ok else "err")
-            if ok and str(msg.get("action", "")) == "ok":
+            if ok and str(msg.get("action", "")) in ("ok", "ok_file"):
                 self._emit_closed()
                 self._shutdown()
         elif cmd == "raise":
@@ -3251,12 +4451,14 @@ class VPWLEditorWindow(Gtk.Window):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--demo", action="store_true")
-    p.add_argument("--scenario", choices=("standard", "overlays", "blank", "broken", "xo", "reltime", "nrc"), default="standard")
+    p.add_argument("--kind", choices=("vpwl", "vpwlf"), default="vpwl")
+    p.add_argument("--file", default=None)
+    p.add_argument("--scenario", choices=("standard", "overlays", "blank", "broken", "xo", "xo60", "reltime", "nrc"), default="standard")
     p.add_argument("--preset", choices=tuple(PRESET_BY_KEY.keys()), default=None)
     p.add_argument("--expanded", action="store_true")
     p.add_argument("--theme", default="dark")
     a, _ = p.parse_known_args()
-    VPWLEditorWindow(demo=a.demo, scenario=a.scenario, expanded=a.expanded, theme=norm_theme(a.theme), preset=a.preset)
+    VPWLEditorWindow(demo=a.demo, scenario=a.scenario, expanded=a.expanded, theme=norm_theme(a.theme), preset=a.preset, kind=a.kind, file_path=a.file)
     Gtk.main()
 
 

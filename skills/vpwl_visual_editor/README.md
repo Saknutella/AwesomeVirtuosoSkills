@@ -4,7 +4,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-A **single-file, drop-in** visual waveform editor for Cadence Virtuoso's `analogLib/vpwl`, replacing manual `Number of pairs of points` (`tvpairs`) counting and tedious row-by-row `Time N` / `Voltage N` entry.
+A **single-file, drop-in** unified visual waveform editor for Cadence Virtuoso's **`analogLib/vpwl`** (≤ 50 inline CDF pairs) and **`analogLib/vpwlf`** (unlimited external `.pwl` file pairs), replacing manual `tvpairs` counting, tedious row-by-row entry, and hand-crafted `.pwl` text files.
 
 | Dark Mode: Compact Canvas + `XO Startup` & `?` Helpdoc | Light Mode: 14 Spectre Modifiers (`nrc`/`rms`) & `?` Helpdoc |
 | :---: | :---: |
@@ -19,22 +19,25 @@ Load in Virtuoso CIW (or add to `~/.cdsinit`):
 load("/path/to/AwesomeVirtuosoSkills/skills/vpwl_visual_editor/vpwl_visual_editor.il")
 ```
 
-- **Open**: Select any `analogLib/vpwl` instance in a schematic and press **`q`**, or use the top **`VPWL Editor`** menu (appended non-destructively alongside Calibre; pressing `q` on non-`vpwl` objects still invokes stock `Edit Object Properties`).
+- **Open**: Select any `analogLib/vpwl` **or** `analogLib/vpwlf` instance in a schematic and press **`q`**, or use the top **`VPWL Editor`** menu (appended non-destructively alongside Calibre; pressing `q` on other objects still invokes stock `Edit Object Properties`).
 - **Bidirectional Raw CDF Switching**:
-  - Click **`Raw CDF...`** at the top-right of the Visual Editor → validates, auto-applies, closes the visual window, and opens stock `Edit Object Properties` at the **exact same screen position**.
-  - Click **`Visual PWL Editor...`** injected at the top-right of `Edit Object Properties` → auto-applies and closes the stock form, then reopens the Visual Editor in-place (100% in-memory injection; never touches `data.dm` on disk).
-- **Uninstall**: Run `vpwlVisUninstall()` in CIW to restore stock `<Key>q`, menus, and CDF `formInitProc`.
+  - Click **`Raw CDF...`** at the top-right of the Visual Editor → validates, auto-applies (writing CDF props and/or `.pwl` file), closes the visual window, and opens stock `Edit Object Properties` at the **exact same screen position**.
+  - Click **`Visual PWL Editor...`** injected at the top-right of `Edit Object Properties` (supported on both `vpwl` and `vpwlf`) → auto-applies and closes the stock form, then reopens the Visual Editor in-place (100% in-memory injection; never touches `data.dm` on disk).
+- **Uninstall**: Run `vpwlVisUninstall()` in CIW to restore stock `<Key>q`, menus, and both `vpwl`/`vpwlf` CDF `formInitProc` hooks.
 
 ---
 
 ## Highlights
 
 ### 1. Direct Manipulation & Safety Guards
-- **Automatic `tvpairs` (1–50)**: Dynamically updates point count on add/delete and cleans stale `t(N+1)..t50` / `v(N+1)..v50` DB properties when shrinking.
-- **Monotonicity Checks & Auto-Ripple**:
+- **Unified `vpwl` + `vpwlf` Support (Unlimited Points via `.pwl` Files)**:
+  - **`vpwl` mode**: Automatically updates `tvpairs` (1–50) on add/delete and cleans stale `t(N+1)..t50` / `v(N+1)..v50` DB properties when shrinking.
+  - **`vpwlf` mode**: Displays a contextual `PWL File:` bar (`Browse...` / `Reload` / `?`), pre-fills `<cwd>/<cell>_<inst>.pwl` when default `"pwlFile"` doesn't exist, expands `~` and `$VAR` / `${VAR}`, guards `file_as_var=ON` & ViVA `.vcsv` files, writes Spectre 25.1-compliant 1-pair-per-line `.pwl` files, renders dense curves (100s–5000 pts) smoothly at 60 fps, and performs lossless **file + CDF rollback** on `Revert` / `Cancel` (including unlinking newly created `.pwl` files).
+  - Both modes support **`Preset ▾ → Import .pwl... / Export .pwl...`** anytime.
+- **Monotonicity Checks, Auto-Ripple & Plain-English Diagnostics**:
   - Raising a point's time past its right neighbor in the table or inline `t:` box automatically shifts subsequent points forward by `Δt` (preserving pulse widths & edges; single-step `Ctrl+Z` undo).
   - Canvas clicks/drags clamp to `t >= 0` and neighbor time limits (hold `Ctrl` while dragging to ripple-shift later points).
-  - Pre-existing non-monotonic `vpwl` instances render offending segments in bold red dashed lines with tinted rows, 1-click **`Auto-Shift` / `Sort t`**, and an **`Apply` / `OK`** safety lock until fixed.
+  - Out-of-order curves (and duplicate timestamps in `.pwl` files, which Spectre rejects) highlight offending segments in bold red dashed lines with plain-English actionable guidance, 1-click **`Auto-Shift` / `Sort t`**, and an **`Apply` / `OK`** safety lock until fixed.
 - **Symbolic Expression & Precision Support**: Design variables & CEL expressions (`vdd`, `t_rise`, `max(t1, t2)`, `pPar(...)`) and full Cadence SI suffixes (`y..Y`, `c`, `%`) are preserved verbatim, with ULP-tolerant time comparisons (`0.1m == 100u`) and staggered cyan/blue diamond badges.
 - **Full 14-Modifier Spectre PWL/RF Parity & Live Overlays**: Expand `Points ▸` to edit the synchronized table and all 14 Spectre PWL/RF modifiers — `td`, `vo`, `scale`, `stretch`, `pwlperiod`, `twidth`, `edgetype`, `vdc`, plus **`abstime`** (Absolute vs Relative `Δt` cumulative waveform editing), **`rms`** (live RMS rescaling preview), **`fundname`**, **`pwlfilter`** (`none`/`nrc`), and conditional **`rolloff` / `pwlbandwidth`** — with exact `halfsine`, `pwlperiod`/`twidth` wrap-around, and orange effective-output overlays. Non-PWL AC/XF/PAC/Noise/Temp parameters remain 100% untouched.
 - **Built-in `?` Hover Helpdocs**: Hover any **`?`** badge (header, preset bars & inputs, Points, and all 14 Spectre modifiers) for ~0.5 s to show a non-focus-stealing Dark/Light help card clamped safely inside the active monitor.
@@ -56,7 +59,7 @@ load("/path/to/AwesomeVirtuosoSkills/skills/vpwl_visual_editor/vpwl_visual_edito
 
 ### 3. Seven Parametric Analog/Mixed-Signal Presets (`Preset ▾`)
 
-Selecting any preset opens a compact contextual modifier bar right above the canvas (press `Enter` or blur to regenerate live, hide with `×`, reopen with `⚙`; always stays within `vpwl`'s 50-pair cap):
+Selecting any preset opens a compact contextual modifier bar right above the canvas (press `Enter` or blur to regenerate live, hide with `×`, reopen with `⚙`; auto-enforces the 50-pair cap in `vpwl` and scales freely up to hundreds of cycles/steps — safety cap 5000 pts — in `vpwlf`):
 
 | Preset | `edgetype` | Live Modifiers | Typical Use Case |
 |---|---|---|---|
@@ -72,7 +75,7 @@ Selecting any preset opens a compact contextual modifier bar right above the can
 
 ## Requirements & Rebuilding from Source
 
-- **Environment**: Verified on Cadence Virtuoso Studio **IC25.1** (RHEL/Linux). The standalone [`vpwl_visual_editor.il`](vpwl_visual_editor.il) (~88 KB) launches system `/usr/bin/python3` via `ipcBeginProcess` using only system `GTK 3.0` + `Cairo` (no extra `pip` packages, zero runtime temporary files on disk).
+- **Environment**: Verified on Cadence Virtuoso Studio **IC25.1** and **Spectre 25.1** transient simulation (RHEL/Linux). The standalone [`vpwl_visual_editor.il`](vpwl_visual_editor.il) (~110 KB) launches system `/usr/bin/python3` via `ipcBeginProcess` using only system `GTK 3.0` + `Cairo` (no extra `pip` packages, zero runtime temporary files on disk).
 - **Rebuild**: After editing [`src/vpwl_host.il`](src/vpwl_host.il) or [`src/vpwl_gui.py`](src/vpwl_gui.py), run inside this directory:
   ```bash
   python3 build_single_file.py
