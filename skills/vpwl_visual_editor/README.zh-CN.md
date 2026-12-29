@@ -1,5 +1,7 @@
 # VPWL Visual Editor
 
+![tested on IC 25.1](https://img.shields.io/badge/tested%20on-IC%2025.1-2ea44f?style=flat)
+
 [English](README.md) | **简体中文**
 
 为 Cadence Virtuoso 中的 `analogLib/vpwl` 提供**单文件即载即用**的可视化波形编辑器，告别手动填写点数（`Number of pairs of points` / `tvpairs`）和逐行输入 `Time N` / `Voltage N` 的繁琐体验。

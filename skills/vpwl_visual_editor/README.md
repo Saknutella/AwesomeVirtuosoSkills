@@ -1,5 +1,7 @@
 # VPWL Visual Editor
 
+![tested on IC 25.1](https://img.shields.io/badge/tested%20on-IC%2025.1-2ea44f?style=flat)
+
 **English** | [简体中文](README.zh-CN.md)
 
 A **single-file, drop-in** visual waveform editor for Cadence Virtuoso's `analogLib/vpwl`, replacing manual `Number of pairs of points` (`tvpairs`) counting and tedious row-by-row `Time N` / `Voltage N` entry.
