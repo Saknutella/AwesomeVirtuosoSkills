@@ -26,7 +26,7 @@
     </td>
     <td valign="top">
       <b><a href="skills/vpwl_visual_editor/README.md">VPWL Visual Editor</a></b> &nbsp;<img src="https://img.shields.io/badge/tested%20on-IC%2025.1-2ea44f?style=flat" alt="tested on IC 25.1" align="absmiddle"><br><br>
-      Interactive visual waveform editor for <code>analogLib/vpwl</code> — click/drag curves with auto <code>tvpairs</code>, 7 parametric analog presets, and seamless Raw CDF switching.<br><br>
+      Interactive visual waveform editor for <code>analogLib/vpwl</code> — click/drag curves with auto <code>tvpairs</code>, 14 Spectre PWL modifiers, 7 parametric analog presets, inline <code>?</code> helpdocs, and seamless Raw CDF switching.<br><br>
       <a href="skills/vpwl_visual_editor/README.md">Docs</a> &middot;
       <a href="skills/vpwl_visual_editor/vpwl_visual_editor.il"><code>vpwl_visual_editor.il</code></a>
     </td>

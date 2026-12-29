@@ -6,7 +6,7 @@
 
 A **single-file, drop-in** visual waveform editor for Cadence Virtuoso's `analogLib/vpwl`, replacing manual `Number of pairs of points` (`tvpairs`) counting and tedious row-by-row `Time N` / `Voltage N` entry.
 
-| Dark Mode: Compact Canvas + Live `XO Startup` Modifiers | Light Mode: Expanded Table + Spectre Overlays + Variables |
+| Dark Mode: Compact Canvas + `XO Startup` & `?` Helpdoc | Light Mode: 14 Spectre Modifiers (`nrc`/`rms`) & `?` Helpdoc |
 | :---: | :---: |
 | ![XO Startup Dark](assets/xo_startup_dark.png) | ![Overlays Light](assets/overlays_light.png) |
 
@@ -35,8 +35,9 @@ load("/path/to/AwesomeVirtuosoSkills/skills/vpwl_visual_editor/vpwl_visual_edito
   - Raising a point's time past its right neighbor in the table or inline `t:` box automatically shifts subsequent points forward by `Δt` (preserving pulse widths & edges; single-step `Ctrl+Z` undo).
   - Canvas clicks/drags clamp to `t >= 0` and neighbor time limits (hold `Ctrl` while dragging to ripple-shift later points).
   - Pre-existing non-monotonic `vpwl` instances render offending segments in bold red dashed lines with tinted rows, 1-click **`Auto-Shift` / `Sort t`**, and an **`Apply` / `OK`** safety lock until fixed.
-- **Symbolic Expression Preservation**: Design variables & expressions (`vdd`, `t_rise`, etc.) are preserved verbatim and rendered as staggered cyan/blue diamond badges.
-- **Live Spectre Overlays**: Expand `Points ▸` to edit the synchronized table and Spectre modifiers (`td`, `vo`, `scale`, `stretch`, `pwlperiod`, `twidth`, `edgetype`, `vdc`) with live `halfsine`, periodic repeat, and orange effective-output overlays.
+- **Symbolic Expression & Precision Support**: Design variables & CEL expressions (`vdd`, `t_rise`, `max(t1, t2)`, `pPar(...)`) and full Cadence SI suffixes (`y..Y`, `c`, `%`) are preserved verbatim, with ULP-tolerant time comparisons (`0.1m == 100u`) and staggered cyan/blue diamond badges.
+- **Full 14-Modifier Spectre PWL/RF Parity & Live Overlays**: Expand `Points ▸` to edit the synchronized table and all 14 Spectre PWL/RF modifiers — `td`, `vo`, `scale`, `stretch`, `pwlperiod`, `twidth`, `edgetype`, `vdc`, plus **`abstime`** (Absolute vs Relative `Δt` cumulative waveform editing), **`rms`** (live RMS rescaling preview), **`fundname`**, **`pwlfilter`** (`none`/`nrc`), and conditional **`rolloff` / `pwlbandwidth`** — with exact `halfsine`, `pwlperiod`/`twidth` wrap-around, and orange effective-output overlays. Non-PWL AC/XF/PAC/Noise/Temp parameters remain 100% untouched.
+- **Built-in `?` Hover Helpdocs**: Hover any **`?`** badge (header, preset bars & inputs, Points, and all 14 Spectre modifiers) for ~0.5 s to show a non-focus-stealing Dark/Light help card clamped safely inside the active monitor.
 - **Native Look & Portability**: Auto-detects IC25.1 Dark / Light themes; works seamlessly on native X11 (RDP / VNC / Xorg) and Xwayland with zero window-switch drift.
 
 ### 2. Canvas Shortcuts
@@ -71,7 +72,7 @@ Selecting any preset opens a compact contextual modifier bar right above the can
 
 ## Requirements & Rebuilding from Source
 
-- **Environment**: Verified on Cadence Virtuoso Studio **IC25.1** (RHEL/Linux). The standalone [`vpwl_visual_editor.il`](vpwl_visual_editor.il) (~70 KB) launches system `/usr/bin/python3` via `ipcBeginProcess` using only system `GTK 3.0` + `Cairo` (no extra `pip` packages, zero runtime temporary files on disk).
+- **Environment**: Verified on Cadence Virtuoso Studio **IC25.1** (RHEL/Linux). The standalone [`vpwl_visual_editor.il`](vpwl_visual_editor.il) (~88 KB) launches system `/usr/bin/python3` via `ipcBeginProcess` using only system `GTK 3.0` + `Cairo` (no extra `pip` packages, zero runtime temporary files on disk).
 - **Rebuild**: After editing [`src/vpwl_host.il`](src/vpwl_host.il) or [`src/vpwl_gui.py`](src/vpwl_gui.py), run inside this directory:
   ```bash
   python3 build_single_file.py

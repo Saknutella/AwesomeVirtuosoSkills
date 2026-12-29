@@ -26,7 +26,7 @@
     </td>
     <td valign="top">
       <b><a href="skills/vpwl_visual_editor/README.zh-CN.md">VPWL Visual Editor</a></b> &nbsp;<img src="https://img.shields.io/badge/tested%20on-IC%2025.1-2ea44f?style=flat" alt="tested on IC 25.1" align="absmiddle"><br><br>
-      <code>analogLib/vpwl</code> 可视化波形编辑器——画布点击/拖拽自动维护 <code>tvpairs</code>，内置 7 类模拟 IC 参数化预设，并与原生 Raw CDF 无缝双向切换。<br><br>
+      <code>analogLib/vpwl</code> 可视化波形编辑器——画布点击/拖拽自动维护 <code>tvpairs</code>，完整覆盖 14 项 Spectre PWL 参数与 7 类模拟 IC 预设，内置 <code>?</code> 悬停帮助，并与原生 Raw CDF 无缝双向切换。<br><br>
       <a href="skills/vpwl_visual_editor/README.zh-CN.md">详细文档</a> &middot;
       <a href="skills/vpwl_visual_editor/vpwl_visual_editor.il"><code>vpwl_visual_editor.il</code></a>
     </td>

@@ -6,7 +6,7 @@
 
 为 Cadence Virtuoso 中的 `analogLib/vpwl` 提供**单文件即载即用**的可视化波形编辑器，告别手动填写点数（`Number of pairs of points` / `tvpairs`）和逐行输入 `Time N` / `Voltage N` 的繁琐体验。
 
-| 暗色模式：紧凑画布 + 晶振起振实时参数栏 | 亮色模式：展开点表 + Spectre 叠加预览 + 符号变量 |
+| 暗色模式：紧凑画布 + `XO Startup` 实时参数栏与 `?` 悬停帮助 | 亮色模式：14 项 Spectre 参数（`nrc`/`rms`）与亮色 `?` 帮助卡片 |
 | :---: | :---: |
 | ![XO Startup Dark](assets/xo_startup_dark.png) | ![Overlays Light](assets/overlays_light.png) |
 
@@ -35,8 +35,9 @@ load("/path/to/AwesomeVirtuosoSkills/skills/vpwl_visual_editor/vpwl_visual_edito
   - 在表格或行内 `t:` 框中把某点时间改大并超过后一点时，自动将后续点按 `Δt` 整体向后顺延（保留脉宽与边沿，`Ctrl+Z` 一键撤销）；
   - 画布点击/拖拽默认限制 `t >= 0` 且受前后邻点时间边界约束（按住 `Ctrl` 拖拽可联动顺延）；
   - 读入已有乱序 `vpwl` 时以红色虚线与红底行高亮报错，提供一键 **`Auto-Shift` / `Sort t`**，修复前阻止 `Apply` / `OK` 写入脏数据。
-- **符号表达式保护**：设计变量与表达式（如 `vdd`、`t_rise`）原样保留读写，画布上以青/蓝菱形徽标错位展示。
-- **Spectre 参数实时叠加预览**：展开 `Points ▸` 抽屉可编辑点表与 Spectre 修饰项（`td`、`vo`、`scale`、`stretch`、`pwlperiod`、`twidth`、`edgetype`、`vdc`），实时渲染 `halfsine` 平滑曲线、周期延拓与橙色有效输出曲线。
+- **符号表达式与高精度兼容**：原样保留设计变量与 CEL 表达式（如 `vdd`、`t_rise`、`max(t1, t2)`、`pPar(...)`）及完整 Cadence SI 单位后缀（`y..Y`、`c`、`%`），内建浮点 ULP 容差（避免 `0.1m` 与 `100u` 误判），画布上以青/蓝菱形徽标错位展示。
+- **14 项 Spectre PWL/RF 参数全量同步与实时叠加预览**：展开 `Points ▸` 抽屉可编辑点表与全部 14 项 Spectre PWL/RF 修饰参数——`td`、`vo`、`scale`、`stretch`、`pwlperiod`、`twidth`、`edgetype`、`vdc`，以及 **`abstime`**（绝对时间 / 相对 `Δt` 累积编辑模式）、**`rms`**（目标 RMS 有效值缩放预览）、**`fundname`**、**`pwlfilter`**（`none`/`nrc` 余弦滤波）及条件参数 **`rolloff` / `pwlbandwidth`**，实时渲染 `halfsine` 平滑曲线、`pwlperiod`/`twidth` 周期回绕与橙色有效输出曲线；其余 AC/XF/PAC/Noise/Temp 参数 100% 原样保留。
+- **内置 `?` 悬停帮助卡片**：鼠标在任意 **`?`** 图标（顶部、7 类预设及参数项、点表及全部 14 项 Spectre 参数）上停留约 0.5 秒即可弹出暗/亮色主题帮助卡片（不抢焦点、自动防出界）。
 - **原生外观与跨平台**：自动检测 IC25.1 暗色/亮色主题；兼容原生 X11（RDP / VNC / Xorg）与 Xwayland，切换窗口零漂移。
 
 ### 2. 画布快捷键一览
@@ -71,7 +72,7 @@ load("/path/to/AwesomeVirtuosoSkills/skills/vpwl_visual_editor/vpwl_visual_edito
 
 ## 运行环境与源码构建
 
-- **运行环境**：Cadence Virtuoso Studio **IC25.1**（RHEL/Linux）实测通过；单文件 [`vpwl_visual_editor.il`](vpwl_visual_editor.il)（~70 KB）通过 `ipcBeginProcess` 调用系统自带 `/usr/bin/python3`（仅依赖系统 `GTK 3.0` + `Cairo`，无需 `pip` 安装，运行时不向磁盘写任何临时文件）。
+- **运行环境**：Cadence Virtuoso Studio **IC25.1**（RHEL/Linux）实测通过；单文件 [`vpwl_visual_editor.il`](vpwl_visual_editor.il)（~88 KB）通过 `ipcBeginProcess` 调用系统自带 `/usr/bin/python3`（仅依赖系统 `GTK 3.0` + `Cairo`，无需 `pip` 安装，运行时不向磁盘写任何临时文件）。
 - **从源码重新打包**：修改 [`src/vpwl_host.il`](src/vpwl_host.il) 或 [`src/vpwl_gui.py`](src/vpwl_gui.py) 后，在本目录执行：
   ```bash
   python3 build_single_file.py

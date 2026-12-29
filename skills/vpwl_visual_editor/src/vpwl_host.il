@@ -7,7 +7,23 @@ unless(boundp('vpwlVisThemeOverride) vpwlVisThemeOverride = nil)
 unless(boundp('vpwlVisState) vpwlVisState = list(nil 'ipcBuf "" 'multiMenuTriggers t))
 
 ;; 2. Utilities
-procedure(vpwlVisMods() '("td" "vo" "scale" "stretch" "pwlperiod" "twidth" "edgetype" "vdc"))
+procedure(vpwlVisModSpecs()
+ '(("td" "time" nil)
+   ("vo" "voltage" nil)
+   ("scale" "none" nil)
+   ("stretch" "none" nil)
+   ("pwlperiod" "time" nil)
+   ("twidth" "time" nil)
+   ("edgetype" "cyclic" ("" "linear" "halfsine"))
+   ("vdc" "voltage" nil)
+   ("abstime" "cyclic" ("" "1" "0"))
+   ("rms" "voltage" nil)
+   ("fundname" "raw" nil)
+   ("pwlfilter" "cyclic" ("" "none" "nrc"))
+   ("rolloff" "none" nil)
+   ("pwlbandwidth" "frequency" nil)))
+
+procedure(vpwlVisMods() mapcar('car vpwlVisModSpecs()))
 procedure(vpwlVisP(cdf nm) cdf && cdfFindParamByName(cdf nm))
 procedure(vpwlVisIdx(item lst) let((m) when((m = member(item lst)) length(lst) - length(m))))
 
@@ -28,21 +44,38 @@ procedure(vpwlVisTrim(str)
   while(b >= a && index(" \t\n\r" substring(s b 1)) b = b - 1)
   if(a > b then "" else substring(s a b - a + 1))))
 
+procedure(vpwlVisParseNum(str @optional unit)
+ let((s c len base r)
+  when(unit != "raw" && (s = vpwlVisTrim(str)) != ""
+   c = buildString(parseString(s " \t\n\r") "")
+   if((r = errset(cdfParseFloatString(c))) && numberp(car(r)) then
+    list(if(c == "-0" then "0" else c) float(car(r)))
+   else
+    len = strlen(c)
+    base = cond(
+     (unit == "time" && len > 3 && lowerCase(substring(c len - 2 3)) == "sec"
+      substring(c 1 len - 3))
+     (unit == "time" && len > 1 && lowerCase(substring(c len 1)) == "s"
+      substring(c 1 len - 1))
+     (unit == "voltage" && len > 1 && lowerCase(substring(c len 1)) == "v"
+      substring(c 1 len - 1))
+     (unit == "frequency" && len > 2 && lowerCase(substring(c len - 1 2)) == "hz"
+      substring(c 1 len - 2))
+     (t c))
+    when(base && (len = strlen(base)) > 3 && lowerCase(substring(base len - 2 3)) == "meg"
+     base = strcat(substring(base 1 len - 3) "M"))
+    when(base && base != "" && (r = errset(cdfParseFloatString(base))) && numberp(car(r))
+     list(if(base == "-0" then "0" else base) float(car(r))))))))
+
 procedure(vpwlVisNum(str @optional unit)
- let((s r len lc)
-  when((s = vpwlVisTrim(str)) != ""
-   if((r = errset(cdfParseFloatString(s))) && numberp(car(r)) then float(car(r))
-   else when((len = strlen(s)) > 1 && unit
-    lc = substring(s len 1)
-    when((unit == "time" && member(lc '("s" "S"))) || (unit == "voltage" && member(lc '("V" "v")))
-     when((r = errset(cdfParseFloatString(substring(s 1 len - 1)))) && numberp(car(r)) float(car(r)))))))))
+ let((p) when((p = vpwlVisParseNum(str unit)) cadr(p))))
 
 procedure(vpwlVisNorm(str @optional unit)
- let((s c)
+ let((s p)
   if((s = vpwlVisTrim(str)) == "" then ""
-  else
-   c = buildString(parseString(s " \t\n\r") "")
-   if(vpwlVisNum(c unit) then c else s))))
+  else if(unit == "raw" then s
+  else if((p = vpwlVisParseNum(s unit)) then car(p)
+  else s)))))
 
 procedure(vpwlVisJStr(str)
  let((s i ch acc)
@@ -123,7 +156,8 @@ procedure(vpwlVisCaptureSnapshot(inst)
   list(nil 'inst inst 'cdfMap cdfMap 'dbProps dbProps 'origModCounter inst~>cellView~>modifiedCounter)))
 
 procedure(vpwlVisApplyToInst(inst points modifiers)
- prog((cdf n tvpP i p nm mE raw unit norm oldV defV isDef dP chkP chkN tN prevT prevI prevS errMsg)
+ prog((cdf n tvpP i p nm m kind choices mE raw norm oldV defV isDef dP dV dDef chkP chkN
+       tN prevT prevI prevS errMsg abE abP abVal isRel fltE fltP fltVal effFilter tNorm vNorm)
   cond(
    (!dbobjectp(inst) return(list(nil 0 "Target vpwl instance is no longer valid")))
    (!vpwlVisEditCV(inst) return(list(nil 0 "Schematic is read-only; switch to Edit mode first")))
@@ -131,24 +165,45 @@ procedure(vpwlVisApplyToInst(inst points modifiers)
    (!listp(points) || !points return(list(nil 0 "At least 1 pair is required")))
    ((n = length(points)) > 50 return(list(nil 50 sprintf(nil "Max 50 pairs (got %d)" n))))
    (!(tvpP = vpwlVisP(cdf "tvpairs")) return(list(nil 0 "Instance lacks 'tvpairs' CDF param"))))
-  ;; Guard against non-monotonic numeric times before mutating CDF
+  ;; Determine effective abstime mode before validating timestamps
+  abE = listp(modifiers) && assoc("abstime" modifiers)
+  abVal = if(abE then vpwlVisTrim(vpwlVisStr(cadr(abE)))
+   else (abP = vpwlVisP(cdf "abstime")) && vpwlVisTrim(vpwlVisStr(abP~>value)))
+  isRel = (abVal == "0")
+
+  ;; Guard timestamps before mutating CDF (relative dt >= 0 when abstime=="0", ULP-tolerant monotonic otherwise)
   i = 1
   foreach(pt points
    unless(errMsg
     raw = vpwlVisNorm(car(pt) "time")
     when((tN = vpwlVisNum(raw "time"))
-     if(prevT && tN < prevT then
-      errMsg = sprintf(nil "Non-monotonic time: t%d (%s) < t%d (%s)" i raw prevI prevS)
-     else prevT = tN prevI = i prevS = raw)))
+     if(isRel then
+      when(tN < -1e-24
+       errMsg = sprintf(nil "Negative relative delta time: t%d (%s) < 0" i raw))
+     else
+      if(prevT && tN < prevT - max(1e-24 1e-12 * max(abs(tN) abs(prevT))) then
+       errMsg = sprintf(nil "Non-monotonic time: t%d (%s) < t%d (%s)" i raw prevI prevS)
+      else when(!prevT || tN > prevT prevT = tN prevI = i prevS = raw)))))
    i = i + 1)
   when(errMsg return(list(nil 0 errMsg)))
   tvpP~>value = n
+  when(n == tvpP~>defValue dbDeletePropByName(inst "tvpairs"))
 
-  ;; Active pairs 1..n & stale cleanup (n+1)..50
+  ;; Active pairs 1..n (storeDefault="no" cleanup) & stale cleanup (n+1)..50
   i = 1
   foreach(pt points
-   when((p = vpwlVisP(cdf sprintf(nil "t%d" i))) p~>value = vpwlVisNorm(car(pt) "time"))
-   when((p = vpwlVisP(cdf sprintf(nil "v%d" i))) p~>value = vpwlVisNorm(cadr(pt) "voltage"))
+   nm = sprintf(nil "t%d" i)
+   tNorm = vpwlVisNorm(car(pt) "time")
+   when((p = vpwlVisP(cdf nm))
+    if(tNorm == "" || tNorm == vpwlVisStr(p~>defValue) then
+     p~>value = p~>defValue dbDeletePropByName(inst nm)
+    else p~>value = tNorm))
+   nm = sprintf(nil "v%d" i)
+   vNorm = vpwlVisNorm(cadr(pt) "voltage")
+   when((p = vpwlVisP(cdf nm))
+    if(vNorm == "" || vNorm == vpwlVisStr(p~>defValue) then
+     p~>value = p~>defValue dbDeletePropByName(inst nm)
+    else p~>value = vNorm))
    i = i + 1)
   for(i (n + 1) 50
    foreach(pfx '("t" "v")
@@ -156,24 +211,35 @@ procedure(vpwlVisApplyToInst(inst points modifiers)
     when((p = vpwlVisP(cdf nm)) p~>value = p~>defValue)
     dbDeletePropByName(inst nm)))
 
-  ;; Modifiers & td callback
+  ;; Modifiers (all 14 PWL-relevant params) & td callback cleanup
   when(listp(modifiers)
-   foreach(m vpwlVisMods()
-    when((mE = assoc(m modifiers))
-     raw = vpwlVisStr(cadr(mE))
-     unit = cond((member(m '("td" "pwlperiod" "twidth")) "time")
-      (member(m '("vo" "vdc")) "voltage") (t nil))
-     norm = if(m == "edgetype" then
-      raw = vpwlVisTrim(raw) if(member(raw '("" "linear" "halfsine")) then raw else "")
-     else vpwlVisNorm(raw unit))
+   fltE = assoc("pwlfilter" modifiers)
+   fltVal = if(fltE then vpwlVisTrim(vpwlVisStr(cadr(fltE)))
+    else (fltP = vpwlVisP(cdf "pwlfilter")) && vpwlVisTrim(vpwlVisStr(fltP~>value)))
+   effFilter = if(member(fltVal '("none" "nrc")) then fltVal else "")
+   foreach(spec vpwlVisModSpecs()
+    m = car(spec) kind = cadr(spec) choices = caddr(spec)
+    mE = assoc(m modifiers)
+    when(mE || (member(m '("rolloff" "pwlbandwidth")) && fltE && effFilter != "nrc")
+     raw = if(mE then vpwlVisStr(cadr(mE)) else "")
+     norm = cond(
+      (member(m '("rolloff" "pwlbandwidth")) && effFilter != "nrc" "")
+      (kind == "cyclic"
+       raw = vpwlVisTrim(raw)
+       if(raw != "" && member(raw choices) then raw else ""))
+      (kind == "raw" vpwlVisTrim(raw))
+      (t vpwlVisNorm(raw kind)))
      when((p = vpwlVisP(cdf m))
       oldV = vpwlVisStr(p~>value) defV = vpwlVisStr(p~>defValue)
       isDef = (norm == "" || norm == defV)
       if(isDef then p~>value = p~>defValue dbDeletePropByName(inst m) else p~>value = norm)
       when(m == "td" && oldV != norm
        vpwlVisCdfCb(cdf p~>callback)
-       when(isDef && (dP = vpwlVisP(cdf "delay")) && vpwlVisStr(dP~>value) == vpwlVisStr(dP~>defValue)
-        dbDeletePropByName(inst "delay")))))))
+       when(isDef && (dP = vpwlVisP(cdf "delay"))
+        dV = vpwlVisStr(dP~>value) dDef = vpwlVisStr(dP~>defValue)
+        when(dV == "" || dV == dDef || dV == oldV
+         dP~>value = dP~>defValue
+         dbDeletePropByName(inst "delay"))))))))
 
   vpwlVisRedraw(inst)
   chkN = if((chkP = vpwlVisP(cdfGetInstCDF(inst) "tvpairs")) then chkP~>value else 0)
@@ -242,7 +308,7 @@ procedure(vpwlVisFormClientPos(outerPos)
    list(cx cy))))
 
 procedure(vpwlVisLoadJson(inst)
- let((cdf cv tvp i tP vP tV vV ptP modP mP pos posJson)
+ let((cdf cv tvp i tP vP tV vV ptP modP m kind mP raw val defV tv pos posJson)
   cdf = cdfGetInstCDF(inst) cv = inst~>cellView tvp = vpwlVisTvp(cdf)
   pos = vpwlVisValidPos(vpwlVisState->switchPos)
   vpwlVisState->switchPos = nil
@@ -253,9 +319,15 @@ procedure(vpwlVisLoadJson(inst)
    ptP = cons(sprintf(nil "{\"t\":%s,\"v\":%s,\"tNum\":%s,\"vNum\":%s}"
     vpwlVisJStr(tV) vpwlVisJStr(vV)
     vpwlVisJNum(vpwlVisNum(tV "time")) vpwlVisJNum(vpwlVisNum(vV "voltage"))) ptP))
-  modP = mapcar(lambda((m)
-   mP = vpwlVisP(cdf m)
-   sprintf(nil "%s:%s" vpwlVisJStr(m) vpwlVisJStr(mP && mP~>value))) vpwlVisMods())
+  modP = mapcar(lambda((spec)
+   m = car(spec) kind = cadr(spec) mP = vpwlVisP(cdf m)
+   raw = vpwlVisStr(mP && mP~>value)
+   val = if(kind == "cyclic" then
+    defV = vpwlVisStr(mP && mP~>defValue)
+    tv = vpwlVisTrim(raw)
+    if(raw == defV || tv == "" then "" else tv)
+   else raw)
+   sprintf(nil "%s:%s" vpwlVisJStr(m) vpwlVisJStr(val))) vpwlVisModSpecs())
   sprintf(nil
    "{\"cmd\":\"load_inst\",\"instance\":{\"lib\":%s,\"cell\":%s,\"view\":%s,\"name\":%s,\"masterLib\":%s,\"masterCell\":%s},\"tvpairs\":%d,\"maxPairs\":50,\"points\":[%s],\"modifiers\":{%s},\"interceptQ\":%s,\"theme\":%s%s}"
    vpwlVisJStr(cv && cv~>libName) vpwlVisJStr(cv && cv~>cellName) vpwlVisJStr(cv && cv~>viewName)
