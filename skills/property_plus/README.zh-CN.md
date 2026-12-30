@@ -54,7 +54,10 @@ load("/path/to/AwesomeVirtuosoSkills/skills/property_plus/property_plus.il")
   - **可选无落盘内存同步模式（`Auto-Sync [OFF]`）**：切换时不写入数据库，仅在内存中把双方共有字段的当前值直接同步到目标窗口。
 
 ### 2. 全场景工程兼容性与安全保障
-- **多选与 `Previous`/`Next` 精准保持**：框选多个对象并在标准 `q` 中翻到第 N 个对象时，点击 `Property+` 仅针对当前第 N 个对象打开**单个**底层属性窗口（不会像直接调 `geQuerySelSet()` 那样瞬间弹出 N 个重叠窗口），同时完整保留画布多选集与 `Apply To` 范围，切回 `Standard Q` 时自动定位回第 N 个对象。
+- **同类型多选批量应用与 `Apply To` 双向同步**：
+  - 当选中 **2 个及以上完全同类型的对象**（如多个注释文字、多个器件、多个引脚、多条导线或多个同类图形；严格区分 `pin` 与 `inst`、`wireLabel` 与 `label`、`wire` 与 `line`）时，`Property+` 顶栏自动出现与标准 `q` 双向同步的 **`Apply To`** 下拉框（`only current` / `all selected (N)`）。
+  - 处于 `all selected (N)` 时，无论点击 **`OK`**、**`Apply`** 还是 **`Standard Q`**，均会精确比对本次实际改动的属性与 DB 属性增量，仅将改动项批量同步给全部选中同类对象（如批量给文字通过 `layer` 改色、统一改 `height`/`font`/`orient`/`isDrafted`/`isOverbar`；批量旋转器件 `orient`、批量增删改 DB `Properties`），自动跳过 `xy`/`bBox`/`points`/器件 `Name` 等独有属性且保留未改动项。
+  - **严格同类型约束**：一旦选中集合包含**混合类型**（如文字 + 器件、引脚 + 器件、导线 + 普通线段等），批量模式自动禁用并保持仅编辑当前单个对象（仍仅开单窗、保留多选集并在切回 `Standard Q` 时精准定位回第 N 个对象）。
 - **完整支持 Edit-In-Place（EIP）与 Symbol 视图**：支持在层级原位编辑（`X` / `geSwitch`）的子模块内部以及 `schematicSymbol` 窗口（含 `"Symbol"` / `"Symbol XL"` 的 `<Key>q` 快捷键）中无缝切换与同步。
 - **只读视图零报错**：自动识别只读视图（`mode == "r"`），双向切换均安全走只读关闭流程，0 `*WARNING*`、0 `*Error*`。
 - **多插件无冲突共存**：

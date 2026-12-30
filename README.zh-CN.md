@@ -52,7 +52,7 @@
     </td>
     <td valign="top">
       <b><a href="skills/property_plus/README.zh-CN.md">Property+</a></b> &nbsp;<img src="https://img.shields.io/badge/compat-IC%206.1%2B%20%2F%2023.1%20%2F%2025.1%2B-0969da?style=flat" alt="compat IC 6.1+ / 23.1 / 25.1+" align="absmiddle"> <img src="https://img.shields.io/badge/tested%20on-IC%2025.1-2ea44f?style=flat" alt="tested on IC 25.1" align="absmiddle"><br><br>
-      将 Virtuoso 隐藏的底层属性编辑器（<code>geQuerySelSet()</code>）以 <b>Property+</b> 原生按钮无缝内嵌进原理图/符号 <code>q</code> 属性窗口——一键通过 <code>layer</code>（LPP）重映射文字/图形颜色，自由编辑 <code>orient</code>/<code>xy</code>/<code>mag</code>/<code>labelType</code> 与底层 DB 属性，支持空选直接打开 CellView 属性编辑器及编辑原生 <code>q</code> 无法打开的图形；支持 <b>Property+ ↔ Standard Q</b> 原位零漂移双向切换与双向状态统一同步、多选定位保持、Edit-In-Place 层级编辑与只读视图零报错，并与 <code>VPWL Visual Editor</code> / <code>CNote</code> 无冲突共存。<br><br>
+      将 Virtuoso 隐藏的底层属性编辑器（<code>geQuerySelSet()</code>）以 <b>Property+</b> 原生按钮无缝内嵌进原理图/符号 <code>q</code> 属性窗口——一键通过 <code>layer</code>（LPP）重映射文字/图形颜色，自由编辑 <code>orient</code>/<code>xy</code>/<code>mag</code>/<code>labelType</code> 与底层 DB 属性，支持空选直接打开 CellView 属性编辑器及编辑原生 <code>q</code> 无法打开的图形；支持 <b>Property+ ↔ Standard Q</b> 原位零漂移双向切换与双向状态统一同步、同类型多选批量应用（与 <code>Apply To</code> 双向同步，混合类型自动禁用）、Edit-In-Place 层级编辑与只读视图零报错，并与 <code>VPWL Visual Editor</code> / <code>CNote</code> 无冲突共存。<br><br>
       <a href="skills/property_plus/README.zh-CN.md">详细文档</a> &middot;
       <a href="skills/property_plus/property_plus.il"><code>property_plus.il</code></a>
     </td>

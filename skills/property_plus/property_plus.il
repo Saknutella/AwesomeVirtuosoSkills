@@ -3,10 +3,12 @@
 ;; ============================================================================
 ;; Embeds Cadence Virtuoso's hidden raw property editor (geQuerySelSet()) right
 ;; inside the standard Schematic / Symbol Edit Object Properties ('q') dialog
-;; with one-click bidirectional in-place switching and unified state sync.
+;; with one-click bidirectional in-place switching, unified state sync, and
+;; homogeneous multi-select batch apply synced with Standard Q's 'Apply To'.
 ;;
 ;; Use cases:
-;;   - Remap label / note / shape colors via layer-purpose pair (LPP)
+;;   - Remap label / note / shape colors via layer-purpose pair (LPP) --
+;;     individually or in batch across multiple selected objects of the same type
 ;;   - Edit hidden low-level attributes (orient, xy, mag, labelType, bBox,
 ;;     purpose, status, raw DB properties) on labels, instances, wires, pins,
 ;;     shapes, symbols, Edit-In-Place sub-cells, and CellViews (empty sel)
@@ -170,7 +172,223 @@ procedure(propPlusNormFieldVal(val)
 )
 
 ;; ----------------------------------------------------------------------------
-;; 3. Form Modification Detection & Shared-Field Transfer (Non-Commit Fallback)
+;; 3. Homogeneous Object Classification & Batch Diff Propagation
+;; ----------------------------------------------------------------------------
+
+;; Classify an OpenAccess object into a strict semantic kind so batch apply
+;; ONLY activates when EVERY selected object is of the exact same kind.
+;; Distinguishes: pin vs inst, wireLabel vs label, wire vs line, and each shape type.
+procedure(propPlusObjectKind(obj)
+  let((ot)
+    when(dbobjectp(obj)
+      ot = obj~>objType
+      cond(
+        (ot == "cellView" 'cellView)
+        (ot == "inst"
+          if(obj~>pin != nil then 'pin else 'inst)
+        )
+        (ot == "label"
+          if(dbobjectp(obj~>net) || obj~>layerName == "wire" ||
+             (dbobjectp(obj~>parent) && (dbobjectp(obj~>parent~>net) || obj~>parent~>layerName == "wire")) then
+            'wireLabel
+          else
+            'label
+          )
+        )
+        (ot == "line"
+          if(dbobjectp(obj~>net) || obj~>layerName == "wire" then 'wire else 'line)
+        )
+        (stringp(ot) && strlen(ot) > 0
+          stringToSymbol(ot)
+        )
+        (t nil)
+      )
+    )
+  )
+)
+
+;; Return the list of selected objects ONLY when >= 2 objects are selected,
+;; the cellview is writable, and EVERY object in the selection has the exact
+;; same propPlusObjectKind as targetObj. Returns nil for single or mixed selections.
+procedure(propPlusHomogeneousTargets(sel targetObj)
+  prog((cv k0 uniq allSame)
+    unless(dbobjectp(targetObj) && targetObj~>objType != "cellView" && listp(sel)
+      return(nil)
+    )
+    cv = targetObj~>cellView
+    when(!dbobjectp(cv) || cv~>mode == "r"
+      return(nil)
+    )
+    k0 = propPlusObjectKind(targetObj)
+    unless(k0 && k0 != 'cellView
+      return(nil)
+    )
+    uniq = nil
+    foreach(o sel
+      when(dbobjectp(o) && o~>objType != "cellView" && o~>cellView == cv && !member(o uniq)
+        uniq = cons(o uniq)
+      )
+    )
+    unless(member(targetObj uniq)
+      uniq = cons(targetObj uniq)
+    )
+    uniq = reverse(uniq)
+    unless(cdr(uniq)
+      return(nil)
+    )
+    allSame = t
+    foreach(o uniq
+      when(propPlusObjectKind(o) != k0
+        allSame = nil
+      )
+    )
+    if(allSame then return(uniq) else return(nil))
+  )
+)
+
+procedure(propPlusScopeIsAllP(val)
+  and(stringp(val) strlen(val) >= 12 substring(val 1 12) == "all selected")
+)
+
+procedure(propPlusBatchAttrNames(kind)
+  case(kind
+    ((label wireLabel)
+      '(lpp theLabel height font orient justify labelType isDrafted isOverbar)
+    )
+    ((inst pin)
+      '(orient mag purpose status)
+    )
+    ((textDisplay)
+      '(lpp height font orient justify isDrafted isOverbar isNameVisible isValueVisible)
+    )
+    ((rect line wire polygon path ellipse arc donut)
+      '(lpp)
+    )
+    (t
+      '(lpp)
+    )
+  )
+)
+
+procedure(propPlusGetObjAttr(obj attr)
+  case(attr
+    (lpp            obj~>lpp)
+    (theLabel       obj~>theLabel)
+    (height         obj~>height)
+    (font           obj~>font)
+    (orient         obj~>orient)
+    (justify        obj~>justify)
+    (labelType      obj~>labelType)
+    (isDrafted      obj~>isDrafted)
+    (isOverbar      obj~>isOverbar)
+    (mag            obj~>mag)
+    (purpose        obj~>purpose)
+    (status         obj~>status)
+    (isNameVisible  obj~>isNameVisible)
+    (isValueVisible obj~>isValueVisible)
+    (t              nil)
+  )
+)
+
+procedure(propPlusSetObjAttr(obj attr val)
+  case(attr
+    (lpp            errset(obj~>lpp = val))
+    (theLabel       errset(obj~>theLabel = val))
+    (height         errset(obj~>height = val))
+    (font           errset(obj~>font = val))
+    (orient         errset(obj~>orient = val))
+    (justify        errset(obj~>justify = val))
+    (labelType      errset(obj~>labelType = val))
+    (isDrafted      errset(obj~>isDrafted = val))
+    (isOverbar      errset(obj~>isOverbar = val))
+    (mag
+      ;; Only set mag on pCell instances to avoid DB-270334 on non-pCell masters
+      when(dbobjectp(obj~>master) && obj~>master~>isParamCell
+        errset(obj~>mag = val)
+      )
+    )
+    (purpose        errset(obj~>purpose = val))
+    (status         errset(obj~>status = val))
+    (isNameVisible  errset(obj~>isNameVisible = val))
+    (isValueVisible errset(obj~>isValueVisible = val))
+    (t              nil)
+  )
+)
+
+procedure(propPlusCaptureObjState(obj kind)
+  let((attrs props)
+    attrs = nil
+    props = nil
+    when(dbobjectp(obj)
+      foreach(a propPlusBatchAttrNames(kind)
+        attrs = cons(list(a propPlusGetObjAttr(obj a)) attrs)
+      )
+      foreach(p obj~>prop
+        when(dbobjectp(p) && stringp(p~>name) && stringp(p~>valueType)
+          props = cons(list(p~>name p~>valueType p~>value) props)
+        )
+      )
+    )
+    list(nil
+      'attrs reverse(attrs)
+      'props reverse(props)
+    )
+  )
+)
+
+;; Propagate ONLY the exact attributes and DB properties that changed on the
+;; primary object between beforeState and afterState to homogeneous peers.
+procedure(propPlusPropagateDelta(beforeState afterState peers)
+  let((bAttrs aAttrs bProps aProps oldPair aName aVal pName pType pVal)
+    when(beforeState && afterState && listp(peers) && peers
+      bAttrs = beforeState->attrs
+      aAttrs = afterState->attrs
+      foreach(pair aAttrs
+        aName = car(pair)
+        aVal = cadr(pair)
+        oldPair = assoc(aName bAttrs)
+        when(oldPair && !equal(aVal cadr(oldPair))
+          foreach(peer peers
+            when(dbobjectp(peer)
+              propPlusSetObjAttr(peer aName aVal)
+            )
+          )
+        )
+      )
+      bProps = beforeState->props
+      aProps = afterState->props
+      ;; Added or modified DB properties
+      foreach(p aProps
+        pName = car(p)
+        pType = cadr(p)
+        pVal = caddr(p)
+        oldPair = assoc(pName bProps)
+        when(!oldPair || !equal(pType cadr(oldPair)) || !equal(pVal caddr(oldPair))
+          foreach(peer peers
+            when(dbobjectp(peer)
+              errset(dbReplaceProp(peer pName pType pVal))
+            )
+          )
+        )
+      )
+      ;; Deleted DB properties
+      foreach(p bProps
+        pName = car(p)
+        unless(assoc(pName aProps)
+          foreach(peer peers
+            when(dbobjectp(peer) && dbFindProp(peer pName)
+              errset(dbDeletePropByName(peer pName))
+            )
+          )
+        )
+      )
+    )
+    t
+  )
+)
+
+;; ----------------------------------------------------------------------------
+;; 4. Form Modification Detection & Shared-Field Transfer (Non-Commit Fallback)
 ;; ----------------------------------------------------------------------------
 
 procedure(propPlusSchFormModifiedP(f)
@@ -202,19 +420,35 @@ procedure(propPlusSchFormModifiedP(f)
   )
 )
 
-procedure(propPlusCapturePeSnapshot(pf)
-  let((vals fld)
+procedure(propPlusPeOwnFieldP(fn meta)
+  and(
+    meta
+    or(
+      fn == meta->btnSym
+      fn == meta->tagSym
+      fn == meta->barSym
+      fn == meta->scopeSym
+    )
+  )
+)
+
+procedure(propPlusCapturePeSnapshot(pf @optional meta)
+  let((vals fld keepFields)
     vals = nil
+    keepFields = nil
     when(pf && type(pf) == 'formStruct
       foreach(fn pf->fieldList
-        fld = get(pf fn)
-        when(fld && !member(fld->fieldType '(frame buttonOnly labelOnly separator))
-          vals = cons(list(fn propPlusNormFieldVal(fld->value)) vals)
+        unless(propPlusPeOwnFieldP(fn meta)
+          keepFields = cons(fn keepFields)
+          fld = get(pf fn)
+          when(fld && !member(fld->fieldType '(frame buttonOnly labelOnly separator))
+            vals = cons(list(fn propPlusNormFieldVal(fld->value)) vals)
+          )
         )
       )
     )
     list(nil
-      'fields copy(pf->fieldList)
+      'fields reverse(keepFields)
       'vals   vals
     )
   )
@@ -234,14 +468,13 @@ procedure(propPlusPeFormModifiedP(pf meta)
     ;; Detect added/deleted property fields via Add / Delete buttons
     when(initFields
       foreach(fn pf->fieldList
-        unless(member(fn initFields) ||
-               (meta && (fn == meta->btnSym || fn == meta->tagSym || fn == meta->barSym))
+        unless(member(fn initFields) || propPlusPeOwnFieldP(fn meta)
           return(t)
         )
       )
     )
     foreach(fn pf->fieldList
-      unless(meta && (fn == meta->btnSym || fn == meta->tagSym || fn == meta->barSym)
+      unless(propPlusPeOwnFieldP(fn meta)
         fld = get(pf fn)
         when(fld && !member(fld->fieldType '(frame buttonOnly labelOnly separator))
           when(fld->modified
@@ -315,7 +548,9 @@ procedure(propPlusApplySharedTransfer(targetForm transferList)
       foreach(pair transferList
         fld = get(targetForm car(pair))
         val = cadr(pair)
-        when(fld && member(car(pair) targetForm->fieldList) && (!member('editable fld->?) || fld->editable) && (!member('enabled fld->?) || fld->enabled)
+        when(fld && member(car(pair) targetForm->fieldList) &&
+             (!member('editable fld->?) || fld->editable) &&
+             (!member('enabled fld->?) || fld->enabled)
           errset(
             when(!equal(fld->value val)
               fld->value = val
@@ -329,7 +564,7 @@ procedure(propPlusApplySharedTransfer(targetForm transferList)
 )
 
 ;; ----------------------------------------------------------------------------
-;; 4. Standard Q (schObjPropForm) Button Injection & Map Hook
+;; 5. Standard Q (schObjPropForm) Button Injection & Map Hook
 ;; ----------------------------------------------------------------------------
 
 procedure(propPlusHasVpwlBtnP(f)
@@ -440,11 +675,122 @@ procedure(propPlusEnsureSchFormButton()
 )
 
 ;; ----------------------------------------------------------------------------
-;; 5. Property+ (_peForm*) Button Injection & Teardown
+;; 6. Property+ (_peForm*) Button, Scope Bar, Done Wrapper & Teardown
 ;; ----------------------------------------------------------------------------
 
+;; Wraps _peForm<N>'s OK / Apply / hiFormDone callback so:
+;;   1) _plForm is always bound to this exact form symbol (peSym)
+;;   2) Instance Name rename works cleanly without Cadence's 'Name' conflict warning
+;;   3) When homogeneous multi-select 'all selected (N)' is active, the exact
+;;      BEFORE->AFTER delta of changed attributes & DB properties propagates
+;;      to all other selected objects of the exact same type.
+procedure(propPlusPeDoneWrapper(peSym)
+  prog((s pf meta obj isRO origDoneStr scopeFld isBatch peers
+        beforeState afterState wantedInstName oldPl)
+    s = propPlusState
+    unless(symbolp(peSym) && boundp(peSym) && (pf = symeval(peSym)) && type(pf) == 'formStruct
+      return(nil)
+    )
+    meta = if(tablep(s->peMeta) then s->peMeta[peSym] else nil)
+    origDoneStr = meta && meta->origDoneStr
+    obj = cond(
+      (dbobjectp(pf->_dbObject) pf->_dbObject)
+      (meta && dbobjectp(meta->targetObj) meta->targetObj)
+      (t nil)
+    )
+    isRO = propPlusIsReadOnlyP(obj (meta && meta->win && car(errset(geGetEditCellView(meta->win)))))
+    when(isRO
+      return(t)
+    )
+
+    ;; Check if homogeneous multi-select batch apply is currently enabled
+    scopeFld = meta && meta->scopeSym && get(pf meta->scopeSym)
+    isBatch = and(
+      meta
+      listp(meta->batchTargets)
+      cdr(meta->batchTargets)
+      scopeFld
+      propPlusScopeIsAllP(scopeFld->value)
+    )
+    peers = if(isBatch && dbobjectp(obj) then
+      setof(o meta->batchTargets dbobjectp(o) && o != obj && o~>cellView == obj~>cellView)
+    else
+      nil
+    )
+    beforeState = if(peers && meta->objKind then propPlusCaptureObjState(obj meta->objKind) else nil)
+
+    ;; Work around Cadence Instance Property Editor 'Name' conflict warning
+    wantedInstName = nil
+    when(dbobjectp(obj) && obj~>objType == "inst" &&
+         get(pf 'Name) && stringp(pf->Name->value)
+      let((wn)
+        wn = propPlusTrim(pf->Name->value)
+        when(strlen(wn) > 0 && wn != obj~>name
+          wantedInstName = wn
+          errset(pf->Name->value = obj~>name)
+          errset(pf->Name->modified = nil)
+        )
+      )
+    )
+
+    ;; Run Cadence's original done callback with _plForm bound to peSym
+    when(stringp(origDoneStr) && strlen(origDoneStr) > 0
+      oldPl = if(boundp('_plForm) then _plForm else nil)
+      _plForm = peSym
+      errsetstring(origDoneStr)
+      when(oldPl && oldPl != peSym
+        _plForm = oldPl
+      )
+    )
+
+    ;; Apply instance rename to primary object only (never duplicate instance names!)
+    when(wantedInstName && dbobjectp(obj)
+      errset(obj~>name = wantedInstName)
+      when(get(pf 'Name) && car(errset(hiIsFormDisplayed(pf)))
+        errset(pf->Name->value = obj~>name)
+      )
+    )
+
+    ;; Propagate exact delta to homogeneous peer objects when Apply To = all selected
+    when(peers && beforeState && dbobjectp(obj)
+      afterState = propPlusCaptureObjState(obj meta->objKind)
+      propPlusPropagateDelta(beforeState afterState peers)
+    )
+
+    when(meta && windowp(meta->win) && isCallable('hiRedraw)
+      errset(hiRedraw(meta->win))
+    )
+    ;; If triggered via Apply (form remains displayed), refresh baseline snapshot
+    when(meta && car(errset(hiIsFormDisplayed(pf)))
+      meta->initialSnapshot = propPlusCapturePeSnapshot(pf meta)
+    )
+    return(t)
+  )
+)
+
+procedure(propPlusHookPeDoneCB(peSym meta)
+  let((pf da origDone origCancel newDone)
+    when(symbolp(peSym) && boundp(peSym) && (pf = symeval(peSym)) && type(pf) == 'formStruct &&
+         isCallable('hiChangeFormCallback)
+      da = pf->_doneAction
+      when(listp(da) && stringp(car(da)) && !index(car(da) "propPlusPeDoneWrapper")
+        origDone = car(da)
+        origCancel = if(cdr(da) then cadr(da) else "")
+        newDone = sprintf(nil "propPlusPeDoneWrapper('%s)" symbolToString(peSym))
+        when(errset(hiChangeFormCallback(pf list(newDone origCancel)))
+          meta->origDoneAction = copy(da)
+          meta->origDoneStr = origDone
+          meta->doneHooked = t
+        )
+      )
+    )
+    t
+  )
+)
+
 procedure(propPlusInjectPeButton(peSym meta)
-  prog((pf suf btnSym tagSym barSym tagText btn lbl hbox ok)
+  prog((pf suf btnSym tagSym barSym scopeSym hasBatch batchCount allLbl initScope
+        tagText btn leftItem hbox ok)
     unless(symbolp(peSym) && boundp(peSym) && (pf = symeval(peSym)) && type(pf) == 'formStruct
       return(nil)
     )
@@ -452,9 +798,12 @@ procedure(propPlusInjectPeButton(peSym meta)
     btnSym = stringToSymbol(sprintf(nil "propPlusStdQBtn_%s" suf))
     tagSym = stringToSymbol(sprintf(nil "propPlusTag_%s" suf))
     barSym = stringToSymbol(sprintf(nil "propPlusTopBar_%s" suf))
+    scopeSym = stringToSymbol(sprintf(nil "propPlusScope_%s" suf))
     when(get(pf btnSym)
       return(t)
     )
+    hasBatch = and(meta listp(meta->batchTargets) cdr(meta->batchTargets) !meta->isReadOnly)
+    batchCount = if(hasBatch then length(meta->batchTargets) else 0)
     tagText = cond(
       (meta && meta->isReadOnly "Property+ (Read-Only)")
       (meta && meta->isEip      "Property+ (Edit-In-Place)")
@@ -469,12 +818,29 @@ procedure(propPlusInjectPeButton(peSym meta)
     ;; IC6.1.7+ / IC23.1 / IC25.1+ hiLayoutForm path (top_layout is vbox)
     when(pf->hiMainLayout &&
          isCallable('hiCreateHorizontalBoxLayout) &&
-         isCallable('hiInsertItemToLayout) &&
-         isCallable('hiCreateLabel)
-      lbl = hiCreateLabel(?name tagSym ?labelText tagText)
+         isCallable('hiInsertItemToLayout)
+      if(hasBatch && isCallable('hiCreateCyclicField) then
+        allLbl = sprintf(nil "all selected (%d)" batchCount)
+        initScope = if(meta && meta->origObjScope == "all selected" then allLbl else "only current")
+        leftItem = hiCreateCyclicField(
+          ?name    scopeSym
+          ?prompt  "Apply To"
+          ?choices list("only current" allLbl)
+          ?value   initScope
+        )
+        tagSym = nil
+      else
+        scopeSym = nil
+        leftItem = if(isCallable('hiCreateLabel) then
+          hiCreateLabel(?name tagSym ?labelText tagText)
+        else
+          nil
+        )
+      )
       hbox = hiCreateHorizontalBoxLayout(
         barSym
-        ?items list(lbl list('stretch_item 1) btn)
+        ?items if(leftItem then list(leftItem list('stretch_item 1) btn)
+                 else list(list('stretch_item 1) btn))
       )
       when(hbox && car(errset(hiInsertItemToLayout(pf hbox ?index 0 ?toLayout 'top_layout)))
         ok = t
@@ -485,6 +851,7 @@ procedure(propPlusInjectPeButton(peSym meta)
       when(car(errset(hiAddField(pf list(btn 280:6 110:25))))
         barSym = nil
         tagSym = nil
+        scopeSym = nil
         ok = t
       )
     )
@@ -492,7 +859,9 @@ procedure(propPlusInjectPeButton(peSym meta)
       meta->btnSym = btnSym
       meta->tagSym = tagSym
       meta->barSym = barSym
+      meta->scopeSym = scopeSym
     )
+    propPlusHookPeDoneCB(peSym meta)
     return(ok)
   )
 )
@@ -504,6 +873,9 @@ procedure(propPlusStripPeButtons()
       foreach(peSym s->peMeta
         meta = s->peMeta[peSym]
         when(symbolp(peSym) && boundp(peSym) && (pf = symeval(peSym)) && type(pf) == 'formStruct
+          when(meta && meta->doneHooked && meta->origDoneAction && isCallable('hiChangeFormCallback)
+            errset(hiChangeFormCallback(pf meta->origDoneAction))
+          )
           cond(
             (meta && meta->barSym && pf->hiMainLayout &&
              isCallable('hiGetLayoutItems) && isCallable('hiDeleteItemFromLayout)
@@ -529,7 +901,7 @@ procedure(propPlusStripPeButtons()
 )
 
 ;; ----------------------------------------------------------------------------
-;; 6. Bidirectional In-Place Switching & State Unification
+;; 7. Bidirectional In-Place Switching & State Unification
 ;; ----------------------------------------------------------------------------
 
 procedure(propPlusCallOrigQ()
@@ -588,9 +960,11 @@ procedure(propPlusIsEipWindowP(win)
 )
 
 ;; Launch geQuerySelSet() for a target object (or cellview when targetObj=nil),
-;; positioned in-place at `pos`, injecting the reverse "Standard Q" button.
+;; positioned in-place at `pos`, injecting the reverse "Standard Q" button
+;; and (when >=2 homogeneous objects are selected) the synced "Apply To" selector.
 procedure(propPlusOpenPeForTarget(win targetObj origSel pos origObjScope origObjGroup sharedTransfer)
-  prog((s cv isRO isEip narrowed existingSyms savedFP newSyms peSym pf meta validOrig)
+  prog((s cv isRO isEip narrowed existingSyms savedFP newSyms peSym pf
+        liveObj objKind batchTargets meta validOrig)
     s = propPlusState
     unless(propPlusUiReadyP() && isCallable('geQuerySelSet)
       return(nil)
@@ -653,7 +1027,6 @@ procedure(propPlusOpenPeForTarget(win targetObj origSel pos origObjScope origObj
     newSyms = setof(sym propPlusDisplayedPeFormSyms() !member(sym existingSyms))
     peSym = car(newSyms)
     unless(peSym
-      ;; Fallback: match displayed _peForm* by _dbObject
       peSym = car(setof(sym propPlusDisplayedPeFormSyms()
         let((f)
           f = symeval(sym)
@@ -676,10 +1049,16 @@ procedure(propPlusOpenPeForTarget(win targetObj origSel pos origObjScope origObj
       propPlusApplySharedTransfer(pf sharedTransfer)
     )
 
+    liveObj = if(dbobjectp(pf->_dbObject) then pf->_dbObject else targetObj)
+    objKind = propPlusObjectKind(liveObj)
+    batchTargets = propPlusHomogeneousTargets(origSel liveObj)
+
     meta = list(nil
       'peSym           peSym
       'win             win
-      'targetObj       if(dbobjectp(pf->_dbObject) then pf->_dbObject else targetObj)
+      'targetObj       liveObj
+      'objKind         objKind
+      'batchTargets    batchTargets
       'origSel         origSel
       'origObjScope    origObjScope
       'origObjGroup    origObjGroup
@@ -688,10 +1067,15 @@ procedure(propPlusOpenPeForTarget(win targetObj origSel pos origObjScope origObj
       'btnSym          nil
       'tagSym          nil
       'barSym          nil
-      'initialSnapshot propPlusCapturePeSnapshot(pf)
+      'scopeSym        nil
+      'doneHooked      nil
+      'origDoneAction  nil
+      'origDoneStr     nil
+      'initialSnapshot nil
     )
     s->peMeta[peSym] = meta
     propPlusInjectPeButton(peSym meta)
+    meta->initialSnapshot = propPlusCapturePeSnapshot(pf meta)
     return(peSym)
   )
 )
@@ -818,7 +1202,7 @@ procedure(propPlusSwitchToSch(peSym)
 
 procedure(propPlusDoSwitchToSch()
   prog((s peSym pf meta pos obj win cv isRO wasMod shouldApply shared
-        oldPl validSel savedFP f steps maxSteps)
+        scopeFld targetScope oldPl validSel savedFP f steps maxSteps)
     s = propPlusState
     peSym = s->pendingToSch
     s->pendingToSch = nil
@@ -840,44 +1224,32 @@ procedure(propPlusDoSwitchToSch()
     shared = if(!propPlusAutoSync && wasMod then propPlusCaptureSharedFromPe(pf) else nil)
     shouldApply = and(!isRO propPlusAutoSync wasMod)
 
-    ;; CRITICAL: bind _plForm to the form SYMBOL (peSym) before hiFormDone/Cancel
-    ;; so Cadence's peSetShapeAtts(_plForm) / peSetTrueInstAtts(_plForm) /
-    ;; peSetObjectProps(_plForm) always target this exact form even if multiple
-    ;; _peForm* windows are open simultaneously.
-    let((wantedInstName)
-      wantedInstName = nil
-      when(shouldApply && dbobjectp(obj) && obj~>objType == "inst" &&
-           get(pf 'Name) && stringp(pf->Name->value)
-        let((wn)
-          wn = propPlusTrim(pf->Name->value)
-          when(strlen(wn) > 0 && wn != obj~>name
-            wantedInstName = wn
-            ;; Reset field before hiFormDone so Cadence's peSetObjectProps
-            ;; does not warn about 'Name' conflicting with attribute 'name'
-            errset(pf->Name->value = obj~>name)
-            errset(pf->Name->modified = nil)
-          )
-        )
+    ;; Capture Apply To scope to sync back into schObjPropForm->objScope
+    scopeFld = meta && meta->scopeSym && get(pf meta->scopeSym)
+    targetScope = cond(
+      (scopeFld && propPlusScopeIsAllP(scopeFld->value) "all selected")
+      (scopeFld "only current")
+      (meta && stringp(meta->origObjScope) meta->origObjScope)
+      (t nil)
+    )
+
+    ;; Commit (runs propPlusPeDoneWrapper when hooked, including homogeneous batch
+    ;; apply and Instance Name fix) or cancel cleanly without dirtying DB.
+    when(car(errset(hiIsFormDisplayed(pf)))
+      oldPl = if(boundp('_plForm) then _plForm else nil)
+      _plForm = peSym
+      if(shouldApply then
+        errset(hiFormDone(pf))
+      else
+        errset(hiFormCancel(pf))
       )
+      when(oldPl && oldPl != peSym
+        _plForm = oldPl
+      )
+      ;; Validation guard: if _peForm refused to close, abort switch!
       when(car(errset(hiIsFormDisplayed(pf)))
-        oldPl = if(boundp('_plForm) then _plForm else nil)
-        _plForm = peSym
-        if(shouldApply then
-          errset(hiFormDone(pf))
-        else
-          errset(hiFormCancel(pf))
-        )
-        when(oldPl && oldPl != peSym
-          _plForm = oldPl
-        )
-        ;; Validation guard: if _peForm refused to close, abort switch!
-        when(car(errset(hiIsFormDisplayed(pf)))
-          s->switching = nil
-          return(nil)
-        )
-      )
-      when(wantedInstName && dbobjectp(obj)
-        errset(obj~>name = wantedInstName)
+        s->switching = nil
+        return(nil)
       )
     )
     when(tablep(s->peMeta)
@@ -929,18 +1301,21 @@ procedure(propPlusDoSwitchToSch()
            dbobjectp(f~>objId) && f~>objId != obj &&
            meta && listp(meta->origSel) && cdr(meta->origSel) &&
            isCallable('schObjPropOrder)
-        maxSteps = if(meta && listp(meta->origSel) then length(meta->origSel) else 1)
+        maxSteps = length(meta->origSel)
         steps = 0
         while(steps < maxSteps && f~>objId != obj
           errset(schObjPropOrder('next))
           steps = steps + 1
         )
       )
-      ;; Restore Apply To scope if user had selected "all selected"
-      when(meta && stringp(meta->origObjScope) && f->objScope &&
-           member(meta->origObjScope f->objScope->choices) &&
-           f->objScope->value != meta->origObjScope
-        errset(f->objScope->value = meta->origObjScope)
+      ;; Sync Apply To scope back into schObjPropForm
+      when(stringp(targetScope) && f->objScope &&
+           member(targetScope f->objScope->choices) &&
+           f->objScope->value != targetScope
+        errset(f->objScope->value = targetScope)
+        when(isCallable('schObjectScopeCB)
+          errset(schObjectScopeCB())
+        )
       )
       when(shared && !propPlusAutoSync
         propPlusApplySharedTransfer(f shared)
@@ -953,7 +1328,7 @@ procedure(propPlusDoSwitchToSch()
 )
 
 ;; ----------------------------------------------------------------------------
-;; 7. User Entrypoints & Shared <Key>q Handler
+;; 8. User Entrypoints & Shared <Key>q Handler
 ;; ----------------------------------------------------------------------------
 
 ;; Open Property+ (geQuerySelSet) directly for current selection or CellView.
@@ -1009,7 +1384,7 @@ procedure(propPlusStandaloneQ()
 )
 
 ;; ----------------------------------------------------------------------------
-;; 8. Settings Toggles, Status & Pure-ASCII Native Help
+;; 9. Settings Toggles, Status & Pure-ASCII Native Help
 ;; ----------------------------------------------------------------------------
 
 procedure(propPlusSyncMenuLabels()
@@ -1063,7 +1438,7 @@ procedure(propPlusRefresh()
 )
 
 procedure(propPlusStatusText()
-  let((win sel schReady peOpen lines)
+  let((win sel schReady peOpen homoCnt lines)
     win = propPlusActiveWindow()
     sel = if(win then car(errset(geGetSelSet(win))) else nil)
     schReady = and(
@@ -1073,8 +1448,13 @@ procedure(propPlusStatusText()
       get(schObjPropForm 'propPlusBtn) != nil
     )
     peOpen = length(propPlusDisplayedPeFormSyms())
+    homoCnt = if(listp(sel) && dbobjectp(car(sel)) then
+      let((ht) ht = propPlusHomogeneousTargets(sel car(sel)) if(ht then length(ht) else 0))
+    else
+      0
+    )
     lines = list(
-      "Property+ (v1.0) - Status"
+      "Property+ (v1.1) - Status"
       ""
       sprintf(nil "Installed             : %s" if(propPlusState->installed then "YES" else "NO"))
       sprintf(nil "Loader Mode           : %s" if(propPlusState->useAvsMenu then "AwesomeSkills Unified" else "Standalone"))
@@ -1082,7 +1462,9 @@ procedure(propPlusStatusText()
       sprintf(nil "Auto-Sync on Switch   : %s" if(propPlusAutoSync then "ON (apply/sync in-place)" else "OFF (memory field transfer)"))
       sprintf(nil "Standard Q Button     : %s" if(schReady then "Injected on schObjPropForm" else "Armed (injects on first 'q')"))
       sprintf(nil "Open Property+ Forms  : %d" peOpen)
-      sprintf(nil "Current Selection     : %d object(s)" if(listp(sel) then length(sel) else 0))
+      sprintf(nil "Current Selection     : %d object(s)%s"
+        if(listp(sel) then length(sel) else 0)
+        if(homoCnt >= 2 then sprintf(nil " (homogeneous batch ready: %d)" homoCnt) else ""))
     )
     buildString(lines "\n")
   )
@@ -1108,11 +1490,12 @@ procedure(propPlusShowStatus()
 
 procedure(propPlusHelpText()
   buildString(list(
-    "Property+ (v1.0)"
+    "Property+ (v1.1)"
     ""
     "Embeds Cadence Virtuoso's hidden raw property editor (geQuerySelSet())"
     "directly inside the standard Schematic / Symbol 'q' dialog with seamless"
-    "bidirectional in-place switching and unified state synchronization."
+    "bidirectional in-place switching, unified state sync, and homogeneous"
+    "multi-select batch apply."
     ""
     "Native Workflow:"
     "  1. Select any label, note, instance, wire, pin, or shape (or nothing"
@@ -1123,6 +1506,14 @@ procedure(propPlusHelpText()
     "     labelType, purpose, status, and raw DB properties."
     "  4. Click 'Standard Q' at the top-right of Property+ to switch back"
     "     in-place with all shared and exclusive edits synchronized."
+    ""
+    "Homogeneous Multi-Select Batch Apply:"
+    "  - When 2+ objects of the EXACT same type are selected (e.g. multiple"
+    "    labels or multiple instances), Property+ displays 'Apply To' synced"
+    "    with Standard Q ('only current' / 'all selected (N)')."
+    "  - Mixed-type selections strictly stay single-object (batch disabled)."
+    "  - Only edited batch-safe attributes and DB properties propagate on"
+    "    OK / Apply / Standard Q; unique fields (xy, bBox, Name) stay intact."
     ""
     "Tips:"
     "  - Works in Schematic, Symbol, Edit-In-Place (EIP), and Read-Only views."
@@ -1151,7 +1542,7 @@ procedure(propPlusShowHelp()
 )
 
 ;; ----------------------------------------------------------------------------
-;; 9. AwesomeSkills Unified Menu & Standalone Fallback (Calibre / PDK Safe)
+;; 10. AwesomeSkills Unified Menu & Standalone Fallback (Calibre / PDK Safe)
 ;; ----------------------------------------------------------------------------
 
 procedure(propPlusUnifiedMenuItems()
@@ -1292,7 +1683,7 @@ procedure(propPlusRemoveStandaloneBindKeys()
 )
 
 ;; ----------------------------------------------------------------------------
-;; 10. Install / Enable / Disable / Uninstall Lifecycle
+;; 11. Install / Enable / Disable / Uninstall Lifecycle
 ;; ----------------------------------------------------------------------------
 
 procedure(propPlusInstall()
@@ -1310,7 +1701,7 @@ procedure(propPlusInstall()
       avsRegisterSkill(list(nil
         'id          'property_plus
         'label       "Property+"
-        'version     "1.0"
+        'version     "1.1"
         'description "In-place geQuerySelSet() toggle inside standard 'q' properties"
         'itemsFn     'propPlusUnifiedMenuItems
         'enableFn    'propPlusEnable
