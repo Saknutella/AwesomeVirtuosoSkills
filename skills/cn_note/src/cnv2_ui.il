@@ -333,7 +333,7 @@ procedure(cnV2UiJsonActiveSlots()
 )
 
 procedure(cnV2UiJsonFontMeta(fonts)
-  let((metaList parts fk path ttcIdx ps elig slot psJson slotJson cfg)
+  let((metaList parts fk path ttcIdx ps elig slot reason psJson slotJson cfg)
     parts = nil
     metaList = if(isCallable('cnV2NativeGetFontMetaList) then
                  car(errset(cnV2NativeGetFontMetaList()))
@@ -349,6 +349,7 @@ procedure(cnV2UiJsonFontMeta(fonts)
           ps = nth(3 m)
           elig = nth(4 m)
           slot = nth(5 m)
+          reason = if(length(m) >= 7 && stringp(nth(6 m)) then nth(6 m) else "")
           psJson = if(stringp(ps) && strlen(ps) > 0 then cnV2UiJsonEscapeStr(ps) else "\"\"")
           slotJson = if(stringp(slot) && strlen(slot) > 0 then cnV2UiJsonEscapeStr(slot) else "null")
           parts = cons(
@@ -359,6 +360,7 @@ procedure(cnV2UiJsonFontMeta(fonts)
               ",\"psName\":" psJson
               ",\"eligible\":" if(elig then "true" else "false")
               ",\"slot\":" slotJson
+              ",\"reason\":" cnV2UiJsonEscapeStr(reason)
               "}"
             )
             parts
@@ -379,6 +381,7 @@ procedure(cnV2UiJsonFontMeta(fonts)
               ",\"psName\":\"\""
               ",\"eligible\":false"
               ",\"slot\":null"
+              ",\"reason\":\"pre_ic251\""
               "}"
             )
             parts

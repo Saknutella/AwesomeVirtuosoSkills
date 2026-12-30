@@ -1192,6 +1192,35 @@ procedure(cnV2NativeAutoFillUnusedSlots()
 ; Called by cnV2RegisterFont whenever a new fontKey is registered:
 ; clears stale cache, unpacks .ttc face when fontsDir is available, and probes PS name
 ; without forcefully hijacking an OA slot (respecting explicit cnV2NativeAssignSlots!).
+procedure(cnV2NativeRemapFontKey(oldKey newKey)
+  let((slot oldSlot oldUp)
+    when(stringp(oldKey) && stringp(newKey) && oldKey != newKey
+      when(tablep(cnV2NativeSlotToKey)
+        foreach(slot cnV2NativeAllSlots
+          when(cnV2NativeSlotToKey[slot] == oldKey
+            cnV2NativeSlotToKey[slot] = newKey
+          )
+        )
+      )
+      when(tablep(cnV2NativeSlotMap)
+        oldSlot = cnV2NativeSlotMap[oldKey]
+        when(stringp(oldSlot) && !stringp(cnV2NativeSlotMap[newKey])
+          cnV2NativeSlotMap[newKey] = oldSlot
+        )
+        remove(oldKey cnV2NativeSlotMap)
+      )
+      when(tablep(cnV2NativeUnpackedMap)
+        oldUp = cnV2NativeUnpackedMap[oldKey]
+        when(stringp(oldUp) && !stringp(cnV2NativeUnpackedMap[newKey])
+          cnV2NativeUnpackedMap[newKey] = oldUp
+        )
+        remove(oldKey cnV2NativeUnpackedMap)
+      )
+    )
+    t
+  )
+)
+
 procedure(cnV2NativeOnFontRegistered(fontKey)
   let((cfg ps)
     when(stringp(fontKey)
@@ -1350,13 +1379,19 @@ procedure(cnV2NativeEligibleFonts()
   )
 )
 
-; Structured Font Metadata API for cn_gui.py & cnv2_ui.il:
-; Returns list of (list key path ttcIdx psName eligible slot) in stable display order.
+; Structured Font Metadata API for cn_gui.py & cnv2_ui.il (Plan A 7-element format):
+; Returns list of (list key path ttcIdx psName eligible slot reason) in stable display order.
+; `reason` machine codes:
+;   ""            -> eligible == t (Fontconfig can load as IC25.1 Native TTF)
+;   "pre_ic251"   -> Virtuoso < IC25.1 or Native TTF mode unavailable/poisoned
+;   "ttc_restart" -> .ttc font not in pre-boot Fontconfig (restart Virtuoso to enable Native)
+;   "not_in_fc"   -> single-face .ttf/.otf not indexed by current Fontconfig
 procedure(cnV2NativeGetFontMetaList()
-  let((fkeys fcSafe natReady eff out fk cfg path ttcIdx ps eligible slot)
-    fcSafe = and(cnV2NativeSupportedP() cnV2NativeCurrentFcSafeP()
-                 (!cnV2NativeStartupPoisoned || cnV2NativeForceReloadP()))
+  let((fkeys supported natReady fcSafe eff out fk cfg path ttcIdx ps eligible slot reason isTtc)
+    supported = cnV2NativeSupportedP()
     natReady = cnV2NativeIsReady()
+    fcSafe = and(supported natReady cnV2NativeCurrentFcSafeP()
+                 (!cnV2NativeStartupPoisoned || cnV2NativeForceReloadP()))
     eff = if(isCallable('cnV2ResolveEngine) then car(errset(cnV2ResolveEngine())) else nil)
     when(fcSafe && null(cnV2NativePathToPs->?)
       cnV2NativeScanFcFonts()
@@ -1375,13 +1410,23 @@ procedure(cnV2NativeGetFontMetaList()
       when(!stringp(ps) && dtpr(cfg) && stringp(cfg->psName)
         ps = cfg->psName
       )
-      slot = when(natReady && eff == 'native
+      slot = when(natReady && eff == 'native && eligible
                let((s)
                  s = cnV2NativeSlotMap[fk]
                  if(stringp(s) then s else nil)
                )
              )
-      out = cons(list(fk path ttcIdx ps eligible slot) out)
+      isTtc = or(
+        (stringp(path) && index(lowerCase(path) ".ttc") != nil)
+        (tablep(cnV2NativeUnpackedMap) && stringp(cnV2NativeUnpackedMap[fk]))
+      )
+      reason = cond(
+        (eligible "")
+        (!supported || !natReady "pre_ic251")
+        (isTtc "ttc_restart")
+        (t "not_in_fc")
+      )
+      out = cons(list(fk path ttcIdx ps eligible slot reason) out)
     )
     reverse(out)
   )
@@ -1389,11 +1434,13 @@ procedure(cnV2NativeGetFontMetaList()
 
 ; Apply full or partial 8-slot assignment alist: accepts BOTH '(("stick" "sarasa-regular") ...)
 ; AND dotted-pair '(("stick" . "sarasa-regular") ("gothic" . nil) ...).
-; nil / "" / "(none)" explicitly unmaps that OA slot (releasing it back to stock Cadence).
+; Strict Eligibility Guard: nil / "" / "(none)" OR any non-eligible font explicitly unmaps
+; that OA slot (never leaving a stale/fake mapping entry!).
 ; Updates graphic.fontsOverrideMapping live and refreshes all open schematics!
 procedure(cnV2NativeAssignSlots(slotAlist)
   prog((newKeyBySlot newPsBySlot slot fk ps entry fkeys mappingStr)
-    unless(cnV2NativeSupportedP()
+    unless(cnV2NativeSupportedP() && cnV2NativeCurrentFcSafeP() &&
+           (!cnV2NativeStartupPoisoned || cnV2NativeForceReloadP())
       return(nil)
     )
     when(null(cnV2NativePathToPs->?)
@@ -1425,13 +1472,15 @@ procedure(cnV2NativeAssignSlots(slotAlist)
           remove(slot newKeyBySlot)
           remove(slot newPsBySlot)
         else
-          when(stringp(fk)
-            ps = cnV2NativePsForFontKey(fk t)
-            when(stringp(ps) && !member(ps cnV2NativePoisonedFonts)
-              newKeyBySlot[slot] = fk
-              newPsBySlot[slot] = ps
-              when(isCallable('cnV2SetFontPsName) cnV2SetFontPsName(fk ps))
-            )
+          ps = if(stringp(fk) then cnV2NativePsForFontKey(fk t) else nil)
+          if(stringp(ps) && strlen(ps) > 0 && !member(ps cnV2NativePoisonedFonts) then
+            newKeyBySlot[slot] = fk
+            newPsBySlot[slot] = ps
+            when(isCallable('cnV2SetFontPsName) cnV2SetFontPsName(fk ps))
+          else
+            ; Strict eligibility guard: non-eligible font unmaps the slot cleanly!
+            remove(slot newKeyBySlot)
+            remove(slot newPsBySlot)
           )
         )
       )

@@ -265,10 +265,114 @@ procedure(cnV2FindRegisteredFontByPath(ttfPath @optional (ttcIndex 0))
   )
 )
 
+; Canonical built-in font keys prioritized during registry deduplication.
+procedure(cnV2BuiltinFontKeys()
+  list("sarasa-regular" "sarasa-bold" "sarasa-semibold" "noto-sc" "noto-serif-sc" "chill-bitmap")
+)
+
+; Purge stale duplicate font keys sharing the same canonical (path, ttcIndex),
+; preferring built-in keys -> currently OA-slot-mapped keys -> first registered key,
+; and transparently remapping cnV2DefaultFont and Native OA slot tables!
+procedure(cnV2DeduplicateFontRegistry()
+  prog((builtins allKeys k cfg groups sig canon idx gKeys winner bestRank rank
+        dupKey dupCfg winCfg kStroke kSolid newOrder removedCnt)
+    builtins = cnV2BuiltinFontKeys()
+    allKeys = nil
+    foreach(k cnV2FontOrder
+      when(stringp(k) && cnV2Fonts[k] && !member(k allKeys)
+        allKeys = cons(k allKeys)
+      )
+    )
+    foreach(k cnV2Fonts->?
+      when(stringp(k) && cnV2Fonts[k] && !member(k allKeys)
+        allKeys = cons(k allKeys)
+      )
+    )
+    allKeys = reverse(allKeys)
+
+    groups = makeTable('cnV2DedupGroups nil)
+    foreach(k allKeys
+      cfg = cnV2Fonts[k]
+      when(dtpr(cfg) && stringp(cfg->ttfPath) && strlen(cfg->ttfPath) > 0
+        canon = cnV2CanonicalFontPath(cfg->ttfPath)
+        idx = if(fixp(cfg->ttcIndex) && cfg->ttcIndex >= 0 then cfg->ttcIndex else 0)
+        sig = sprintf(nil "%s|%d" canon idx)
+        groups[sig] = append(groups[sig] list(k))
+      )
+    )
+
+    removedCnt = 0
+    foreach(sig groups->?
+      gKeys = groups[sig]
+      when(dtpr(gKeys) && length(gKeys) > 1
+        winner = nil
+        bestRank = 999999
+        foreach(k gKeys
+          cond(
+            (member(k builtins)
+              ; Lower index in builtins = higher priority (0..5)
+              rank = length(builtins) - length(member(k builtins))
+            )
+            (boundp('cnV2NativeSlotMap) && tablep(cnV2NativeSlotMap) && stringp(cnV2NativeSlotMap[k])
+              rank = 100
+            )
+            (t
+              rank = 200
+            )
+          )
+          when(rank < bestRank
+            bestRank = rank
+            winner = k
+          )
+        )
+        unless(stringp(winner)
+          winner = car(gKeys)
+        )
+        winCfg = cnV2Fonts[winner]
+
+        foreach(dupKey gKeys
+          when(dupKey != winner
+            dupCfg = cnV2Fonts[dupKey]
+            when(dtpr(dupCfg) && dtpr(winCfg) && stringp(dupCfg->psName) && null(winCfg->psName)
+              putprop(winCfg dupCfg->psName 'psName)
+            )
+            remove(dupKey cnV2Fonts)
+            kStroke = cnV2CacheKey(dupKey "stroke")
+            kSolid = cnV2CacheKey(dupKey "solid")
+            remove(kStroke cnV2GlyphCache)
+            remove(kSolid cnV2GlyphCache)
+            remove(kStroke cnV2MetaCache)
+            remove(kSolid cnV2MetaCache)
+            remove(kStroke cnV2CacheLoaded)
+            remove(kSolid cnV2CacheLoaded)
+            when(boundp('cnV2DefaultFont) && cnV2DefaultFont == dupKey
+              cnV2DefaultFont = winner
+            )
+            when(isCallable('cnV2NativeRemapFontKey)
+              errset(cnV2NativeRemapFontKey(dupKey winner))
+            )
+            removedCnt = removedCnt + 1
+          )
+        )
+      )
+    )
+
+    ; Rebuild cnV2FontOrder cleanly with only surviving unique keys
+    newOrder = nil
+    foreach(k allKeys
+      when(cnV2Fonts[k] && !member(k newOrder)
+        newOrder = cons(k newOrder)
+      )
+    )
+    cnV2FontOrder = reverse(newOrder)
+    return(removedCnt)
+  )
+)
+
 ; Register an external font (deduplicating by canonical path + ttcIndex).
 ; Returns the canonical fontKey string (existing key if deduplicated, or fontKey if new).
-procedure(cnV2RegisterFont(fontKey ttfPath @key (ttcIndex 0) (strokeCache nil) (solidCache nil) (psName nil))
-  prog((idx canonPath existingKey existingCfg sCache fCache psStr entry kStroke kSolid)
+procedure(cnV2RegisterFont(fontKey ttfPath @key (ttcIndex 0) (strokeCache nil) (solidCache nil) (psName nil) (preferNewKey nil))
+  prog((idx canonPath existingKey existingCfg builtins sCache fCache psStr entry kStroke kSolid)
     unless(stringp(fontKey) && strlen(fontKey) > 0
       warn("cnV2RegisterFont: fontKey must be a non-empty string: %L\n" fontKey)
       return(nil)
@@ -283,8 +387,12 @@ procedure(cnV2RegisterFont(fontKey ttfPath @key (ttcIndex 0) (strokeCache nil) (
 
     ; Deduplicate by canonical path + ttcIndex so picking an already-registered file
     ; returns the existing fontKey (e.g. "chill-bitmap") instead of creating duplicates!
+    ; If preferNewKey=t (built-in discovery upgrading an older non-builtin duplicate key),
+    ; allow registering the canonical built-in key so cnV2DeduplicateFontRegistry() cleanly
+    ; remaps & purges the stale duplicate.
     existingKey = cnV2FindRegisteredFontByPath(canonPath idx)
-    when(stringp(existingKey)
+    builtins = cnV2BuiltinFontKeys()
+    when(stringp(existingKey) && (!preferNewKey || existingKey == fontKey || member(existingKey builtins))
       existingCfg = cnV2Fonts[existingKey]
       when(dtpr(existingCfg) && stringp(psStr) && null(existingCfg->psName)
         putprop(existingCfg psStr 'psName)
@@ -467,6 +575,7 @@ procedure(cnV2InitDefaultFonts()
         ?ttcIndex regIdx
         ?strokeCache regStroke
         ?solidCache regSolid
+        ?preferNewKey t
       )
     )
 
@@ -484,6 +593,7 @@ procedure(cnV2InitDefaultFonts()
           ?ttcIndex boldIdx
           ?strokeCache boldStroke
           ?solidCache boldSolid
+          ?preferNewKey t
         )
       )
     )
@@ -491,7 +601,7 @@ procedure(cnV2InitDefaultFonts()
     ; Sarasa SemiBold (distinct medium-heavy weight when installed)
     semiTtf = cnV2FindFontFile(list("SarasaUiSC-SemiBold.ttf" "SarasaGothicSC-SemiBold.ttf" "sarasa-ui-sc-semibold.ttf"))
     when(semiTtf && isFile(semiTtf) && semiTtf != regTtf && semiTtf != boldTtf && null(cnV2Fonts["sarasa-semibold"])
-      cnV2RegisterFont("sarasa-semibold" semiTtf ?ttcIndex 0)
+      cnV2RegisterFont("sarasa-semibold" semiTtf ?ttcIndex 0 ?preferNewKey t)
     )
 
     ; System Noto Sans CJK SC (backward-compatible key "noto-sc")
@@ -507,6 +617,7 @@ procedure(cnV2InitDefaultFonts()
     when(notoTtf && isFile(notoTtf) && notoTtf != regTtf && null(cnV2Fonts["noto-sc"])
       cnV2RegisterFont("noto-sc" notoTtf
         ?ttcIndex (if index(lowerCase(notoTtf) ".ttc") then 2 else 0)
+        ?preferNewKey t
       )
     )
 
@@ -523,17 +634,24 @@ procedure(cnV2InitDefaultFonts()
     when(serifTtf && isFile(serifTtf) && null(cnV2Fonts["noto-serif-sc"])
       cnV2RegisterFont("noto-serif-sc" serifTtf
         ?ttcIndex (if index(lowerCase(serifTtf) ".ttc") then 2 else 0)
+        ?preferNewKey t
       )
     )
 
     ; Optional ChillBitmap pixel CJK font when installed
     chillTtf = cnV2FindFontFile(list("ChillBitmap_16px.ttf" "ChillBitmap_7px.ttf"))
     when(chillTtf && isFile(chillTtf) && null(cnV2Fonts["chill-bitmap"])
-      cnV2RegisterFont("chill-bitmap" chillTtf ?ttcIndex 0)
+      cnV2RegisterFont("chill-bitmap" chillTtf ?ttcIndex 0 ?preferNewKey t)
     )
 
+    ; Purge any stale pre-existing duplicate font keys left over from earlier hot-reloads
+    cnV2DeduplicateFontRegistry()
     cnV2ListFonts()
   )
+)
+
+procedure(cnV2DiscoverFonts()
+  cnV2InitDefaultFonts()
 )
 
 procedure(cnV2ListFonts()

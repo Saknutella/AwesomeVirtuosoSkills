@@ -36,7 +36,7 @@ load("/path/to/AwesomeVirtuosoSkills/skills/cn_note/cn_note.il")
 
 | 操作 | 原生交互方式 |
 |---|---|
-| **放置** | 按 **`Shift+N`**、**`N`** 或 **`Shift+L`** 打开原生 Note 表单，点击顶部 **`CNote (Chinese / Unicode)...`** 按钮（拉起深色高对比度 UTF-8 中文编辑器，字体下拉清晰标注 `[Native: <槽位>]` / `[Vector Overlay]`，点击 **`注册 .ttf...`** 即可打开一体化 `原 -> 新` 字体槽位映射弹窗（支持 `添加 ttf` 自动去重、`+ New`、`×` 解绑），确认后进入**无边框黄色中文跟随鼠标实时预览放置**）。 |
+| **放置** | 按 **`Shift+N`**、**`N`** 或 **`Shift+L`** 打开原生 Note 表单，点击顶部 **`CNote (Chinese / Unicode)...`** 按钮（拉起深色高对比度 UTF-8 中文编辑器，字体下拉按 `原生: <槽位>` 与 `矢量渲染` 1:1 分组对齐，点击 **`字体与映射...`** 即可打开一体化 `原 -> 新` 字体槽位映射弹窗（仅列出原生可用字体、支持 `添加 ttf` 自动去重、`+ New`、`×` 解绑及下方非槽位矢量字体说明），确认后进入**无边框黄色中文跟随鼠标实时预览放置**）。 |
 | **选中** | 未选中时画布上仅显示**纯净无边框中文**；点击文字内部或直接框选即可触发 Cadence 原生紧贴选中高亮框（即使 1–4 字符短文本也零外溢）。 |
 | **编辑** | 选中中文注释后按 **`q`** —— 打开预填好文本、字体、风格（常规/粗体）、颜色、字号与方向的 UTF-8 编辑器；选中其他器件按 `q` 仍执行原生属性编辑（与 `VPWL Visual Editor` 无缝共存）。 |
 | **移动** | 按 **`m`** 或 **`Shift+M`** —— 整体平移注释且不拉扯变形，覆盖层自动同步。 |
@@ -59,7 +59,7 @@ load("/path/to/AwesomeVirtuosoSkills/skills/cn_note/cn_note.il")
 - **回退预览模式**：随时通过 `AwesomeSkills -> CNote -> Toggle Fallback Preview (No-SKILL View)` 预览无插件同事看到的真实视图。
 
 ### 3. 深色高对比度 UTF-8 编辑器、`/tmp` 自愈解压与外置字体
-- **绕过 Virtuoso `LANG=C` 乱码限制**：内嵌异步 **GTK3**（首选，`STYLE_PROVIDER_PRIORITY_USER` 深色 CSS，即使系统强制浅色 `GTK_THEME=Adwaita` 下拉菜单也清晰锐利）/ **Tkinter**（自动降级）中文编辑器，字体下拉框实时显示 `[Native: <槽位>]` / `[Vector Overlay]` 徽标，并内置原生 Virtuoso `\uXXXX` 回退表单。
+- **绕过 Virtuoso `LANG=C` 乱码限制**：内嵌异步 **GTK3**（首选，`STYLE_PROVIDER_PRIORITY_USER` 深色 CSS，即使系统强制浅色 `GTK_THEME=Adwaita` 下拉菜单也清晰锐利）/ **Tkinter**（自动降级）中文编辑器，字体下拉框与映射弹窗 1:1 分组对齐，全中文标注 `原生: <槽位>` 与 `矢量渲染` 状态，并内置原生 Virtuoso `\uXXXX` 回退表单。
 - **单文件自愈解压**：`cn_note.il` 内嵌 `cn_gui.py` 与 `ttf_vectorize.py`（`zlib9 + base64`），按需原子解压至 `$TMPDIR/cn_note_<user>_<hash>/`（默认 `/tmp/...`），不污染 `~/.cache`、用户配置文件或只读仓库目录；若 `/tmp` 在长会话中被系统定时清理，下次调用自动秒级重新解压自愈。
 - **动态外置字体发现**：自动扫描 `$HOME/.local/share/fonts`、`$HOME/.fonts`、`/usr/share/fonts` 与 `fc-match :lang=zh-cn`，仓库零二进制字体文件；可随时注册自定义字体：
   ```lisp
