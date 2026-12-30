@@ -458,12 +458,15 @@ procedure(vpwlVisGuiPayloadChunks()
 ;; 6. Bindkey & Raw CDF Helpers
 procedure(vpwlVisCallOrigQ()
  let((win app e orig)
-  win = hiGetCurrentWindow() app = win && hiGetAppType(win)
-  e = or(app && assoc(app vpwlVisState->origBindKeys) assoc("Schematics" vpwlVisState->origBindKeys))
-  orig = e && cadr(e)
-  if(!stringp(orig) || orig == "" || orig == "vpwlVisEditPropOrVisual()" || orig == "schHiObjectProperty()" then
-   schHiObjectProperty()
-  else errsetstring(orig))))
+  if(vpwlVisState->useAvsQ && isCallable('avsCallOrigQ) then
+   avsCallOrigQ()
+  else
+   win = hiGetCurrentWindow() app = win && hiGetAppType(win)
+   e = or(app && assoc(app vpwlVisState->origBindKeys) assoc("Schematics" vpwlVisState->origBindKeys))
+   orig = e && cadr(e)
+   if(!stringp(orig) || orig == "" || orig == "vpwlVisEditPropOrVisual()" || orig == "schHiObjectProperty()" then
+    schHiObjectProperty()
+   else errsetstring(orig)))))
 
 procedure(vpwlVisInvokeRawCDF()
  let((s inst win pos cpos f ciw oldFP tries)
@@ -544,37 +547,40 @@ procedure(vpwlVisDoSwitchFromRawCDF()
 
 procedure(vpwlVisInstallCdfHook()
  let((dd base orig saved f)
-  foreach(cell vpwlVisCdfCells()
-   when((dd = ddGetObj("analogLib" cell)) && (base = cdfGetBaseCellCDF(dd))
-    unless(assoc(cell vpwlVisState->origFormInitMap)
-     orig = base~>formInitProc
-     saved = cond(
-      (stringp(orig) && orig != "" && orig != "vpwlVisCdfFormInit" orig)
-      (cell == "vpwl" && stringp(vpwlVisState->origVpwlFormInit) &&
-       vpwlVisState->origVpwlFormInit != "" && vpwlVisState->origVpwlFormInit != "vpwlVisCdfFormInit"
-       vpwlVisState->origVpwlFormInit)
-      (t nil))
-     vpwlVisState->origFormInitMap = cons(list(cell saved) vpwlVisState->origFormInitMap))
-    putpropq(base "vpwlVisCdfFormInit" formInitProc)))
+  when(isCallable('ddGetObj) && isCallable('cdfGetBaseCellCDF)
+   foreach(cell vpwlVisCdfCells()
+    when((dd = ddGetObj("analogLib" cell)) && (base = cdfGetBaseCellCDF(dd))
+     unless(assoc(cell vpwlVisState->origFormInitMap)
+      orig = base~>formInitProc
+      saved = cond(
+       (stringp(orig) && orig != "" && orig != "vpwlVisCdfFormInit" orig)
+       (cell == "vpwl" && stringp(vpwlVisState->origVpwlFormInit) &&
+        vpwlVisState->origVpwlFormInit != "" && vpwlVisState->origVpwlFormInit != "vpwlVisCdfFormInit"
+        vpwlVisState->origVpwlFormInit)
+       (t nil))
+      vpwlVisState->origFormInitMap = cons(list(cell saved) vpwlVisState->origFormInitMap))
+     putpropq(base "vpwlVisCdfFormInit" formInitProc))))
   vpwlVisState->cdfHookSaved = t
-  when(boundp('schObjPropForm) && (f = schObjPropForm) && hiIsFormDisplayed(f)
+  when(boundp('schObjPropForm) && (f = schObjPropForm) &&
+       isCallable('hiIsFormDisplayed) && car(errset(hiIsFormDisplayed(f)))
    vpwlVisInjectPropBtn(f)) t))
 
 procedure(vpwlVisRemoveCdfHook()
  let((dd base e orig f btn bf)
-  foreach(cell vpwlVisCdfCells()
-   when((dd = ddGetObj("analogLib" cell)) && (base = cdfGetBaseCellCDF(dd))
-    e = assoc(cell vpwlVisState->origFormInitMap)
-    orig = if(e then cadr(e)
-     else if(cell == "vpwl" then vpwlVisState->origVpwlFormInit else nil))
-    when(base~>formInitProc == "vpwlVisCdfFormInit"
-     putpropq(base if(stringp(orig) then orig else "") formInitProc))))
+  when(isCallable('ddGetObj) && isCallable('cdfGetBaseCellCDF)
+   foreach(cell vpwlVisCdfCells()
+    when((dd = ddGetObj("analogLib" cell)) && (base = cdfGetBaseCellCDF(dd))
+     e = assoc(cell vpwlVisState->origFormInitMap)
+     orig = if(e then cadr(e)
+      else if(cell == "vpwl" then vpwlVisState->origVpwlFormInit else nil))
+     when(base~>formInitProc == "vpwlVisCdfFormInit"
+      putpropq(base if(stringp(orig) then orig else "") formInitProc)))))
   vpwlVisState->origFormInitMap = nil
   vpwlVisState->cdfHookSaved = nil vpwlVisState->origVpwlFormInit = nil
   when(boundp('schObjPropForm) && (f = schObjPropForm) && (btn = get(f 'vpwlVisPropBtn))
    when((bf = get(f 'basic)) && listp(bf)
     putpropq(bf setof(el get(bf 'fieldList) car(el) != btn) fieldList))
-   errset(hiDeleteField(f 'vpwlVisPropBtn))) t))
+   when(isCallable('hiDeleteField) errset(hiDeleteField(f 'vpwlVisPropBtn)))) t))
 
 ;; 7. Zero-Temp-File Async IPC Bridge (zlib+b64, zero double-quotes for cdsServIpc)
 procedure(vpwlVisPythonCmd()
@@ -705,38 +711,77 @@ procedure(vpwlVisOpenSelected()
   vpwlVisState->switchPos = nil
   return(vpwlVisOpen(car(targets) win))))
 
+procedure(vpwlVisHandleQ(win sel)
+ if(vpwlVisInterceptQ && sel && null(cdr(sel)) && vpwlVisIsTargetInst(car(sel)) then
+  vpwlVisState->switchPos = nil
+  vpwlVisOpen(car(sel) win)
+  t
+ else nil))
+
 procedure(vpwlVisEditPropOrVisual()
  let((win r sel)
   win = hiGetCurrentWindow()
   sel = win && (r = errset(geGetSelSet(win))) && car(r)
-  if(vpwlVisInterceptQ && sel && null(cdr(sel)) && vpwlVisIsTargetInst(car(sel)) then
-   vpwlVisState->switchPos = nil
-   vpwlVisOpen(car(sel) win)
-  else vpwlVisCallOrigQ())))
+  unless(vpwlVisHandleQ(win sel)
+   vpwlVisCallOrigQ())))
 
-;; 9. Menu, Triggers & Bindkeys (Calibre-preserving)
+;; 9. Menu, Triggers & Bindkeys (Calibre-preserving; AwesomeSkills-aware)
 procedure(vpwlVisSyncQ()
  let((lbl)
   lbl = if(vpwlVisInterceptQ then "Toggle 'q' Interception for vpwl/vpwlf [ON]"
    else "Toggle 'q' Interception for vpwl/vpwlf [OFF]")
-  when(boundp('vpwlVisMenu) && vpwlVisMenu errset(hiSetMenuItemText(vpwlVisMenu 'vpwlVisItemToggleQ lbl)))
+  when(boundp('vpwlVisMenu) && vpwlVisMenu && isCallable('hiSetMenuItemText)
+   errset(hiSetMenuItemText(vpwlVisMenu 'vpwlVisItemToggleQ lbl)))
+  when(isCallable('avsSetMenuItemText)
+   errset(avsSetMenuItemText('vpwlVisItemToggleQ lbl)))
   lbl))
 
+procedure(vpwlVisHelpText()
+ buildString(
+  list(
+   "VPWL Visual Editor (v3.0)"
+   ""
+   "Interactive graphical waveform editor for analogLib/vpwl (inline CDF)"
+   "and analogLib/vpwlf (unlimited external .pwl files) with 14 Spectre"
+   "modifiers, parametric presets, and inline ? hover help."
+   ""
+   "How to Use:"
+   "  - Select any vpwl or vpwlf instance and press 'q' to open visually."
+   "  - Click 'Raw CDF...' inside the editor or 'Visual PWL Editor...' in"
+   "    Edit Object Properties to switch seamlessly between both views."
+   "  - Toggle 'q' interception or disable anytime under Settings."
+   "  - Pressing 'q' on all other objects runs stock Edit Object Properties."
+  )
+  "\n"))
+
+procedure(vpwlVisUnifiedMenuItems()
+ list(
+  list('vpwlVisItemOpen "Open Visual Editor for Selected vpwl/vpwlf" "vpwlVisOpenSelected()")
+  list('vpwlVisItemRawCdf "Standard Edit Object Properties (Raw CDF)" "vpwlVisOpenRawCDF()")
+  'sep
+  list('submenu 'vpwlVisSettingsSub "Settings"
+   list(
+    list('vpwlVisItemToggleQ vpwlVisSyncQ() "vpwlVisToggleInterceptQ()")
+    'sep
+    list('vpwlVisItemDisable "Disable VPWL Visual Editor" "avsDefer(\"avsDisableSkill('vpwl_visual_editor)\")")))))
+
 procedure(vpwlVisEnsureMenu()
- unless(boundp('vpwlVisMenu) && vpwlVisMenu
-  hiCreatePulldownMenu('vpwlVisMenu "VPWL Editor"
-   mapcar(lambda((x)
-     if(cdr(x) then hiCreateMenuItem(?name car(x) ?itemText cadr(x) ?callback caddr(x))
-     else hiCreateSeparatorMenuItem(?name car(x))))
-    list('(vpwlVisItemOpen "Open Visual Editor for Selected vpwl/vpwlf" "vpwlVisOpenSelected()")
-         '(vpwlVisItemRawCdf "Standard Edit Object Properties (q)" "vpwlVisOpenRawCDF()")
-         '(vpwlVisSep1)
-         list('vpwlVisItemToggleQ vpwlVisSyncQ() "vpwlVisToggleInterceptQ()")
-         '(vpwlVisSep2)
-         '(vpwlVisItemUninstall "Uninstall VPWL Visual Editor" "vpwlVisUninstall()")))))
- when(boundp('vpwlVisMenu) && vpwlVisMenu
-  errset(hiSetMenuItemText(vpwlVisMenu 'vpwlVisItemOpen "Open Visual Editor for Selected vpwl/vpwlf")))
- vpwlVisSyncQ() vpwlVisMenu)
+ when(isCallable('hiCreatePulldownMenu) && isCallable('hiCreateMenuItem)
+  unless(boundp('vpwlVisMenu) && vpwlVisMenu
+   hiCreatePulldownMenu('vpwlVisMenu "VPWL Editor"
+    mapcar(lambda((x)
+      if(cdr(x) then hiCreateMenuItem(?name car(x) ?itemText cadr(x) ?callback caddr(x))
+      else hiCreateSeparatorMenuItem(?name car(x))))
+     list('(vpwlVisItemOpen "Open Visual Editor for Selected vpwl/vpwlf" "vpwlVisOpenSelected()")
+          '(vpwlVisItemRawCdf "Standard Edit Object Properties (q)" "vpwlVisOpenRawCDF()")
+          '(vpwlVisSep1)
+          list('vpwlVisItemToggleQ vpwlVisSyncQ() "vpwlVisToggleInterceptQ()")
+          '(vpwlVisSep2)
+          '(vpwlVisItemUninstall "Uninstall VPWL Visual Editor" "vpwlVisUninstall()")))))
+  when(boundp('vpwlVisMenu) && vpwlVisMenu && isCallable('hiSetMenuItemText)
+   errset(hiSetMenuItemText(vpwlVisMenu 'vpwlVisItemOpen "Open Visual Editor for Selected vpwl/vpwlf"))))
+ vpwlVisSyncQ()
+ if(boundp('vpwlVisMenu) then vpwlVisMenu else nil))
 
 procedure(vpwlVisSetInterceptQ(flag)
  vpwlVisInterceptQ = if(flag then t else nil)
@@ -754,61 +799,124 @@ procedure(vpwlVisMenuTrigger(args)
    cond((!listp(origMenus) list(menu))
     (member(menu origMenus) || member('vpwlVisMenu origMenus) origMenus)
     (t append(origMenus list(menu))))
-  else list(menu))))
+  else if(menu then list(menu) else nil))))
+
+procedure(vpwlVisRemoveStandaloneMenu()
+ let((s ai ka km kp idx wins menus)
+  s = vpwlVisState
+  when(isCallable('deGetAppInfo) && (ai = car(errset(deGetAppInfo("schematic"))))
+   when(ai->userMenuTrigger == 'vpwlVisMenuTrigger || member('vpwlVisMenuTrigger ai->userMenuTrigList)
+    ka = or(copy(ai->userAppTrigList) when(ai->userAppTrigger list(ai->userAppTrigger)))
+    km = or(remove('vpwlVisMenuTrigger copy(ai->userMenuTrigList))
+     when(ai->userMenuTrigger && ai->userMenuTrigger != 'vpwlVisMenuTrigger list(ai->userMenuTrigger))
+     copy(s->origMenuTrigList))
+    kp = or(copy(ai->userPostInstallTrigList) when(ai->userPostInstallTrigger list(ai->userPostInstallTrigger)))
+    when(isCallable('deUnRegUserTriggers) && isCallable('deRegUserTriggers)
+     errset(deUnRegUserTriggers("schematic"))
+     foreach(tr ka when(tr errset(deRegUserTriggers("schematic" tr nil nil))))
+     foreach(tr km when(tr errset(deRegUserTriggers("schematic" nil tr nil))))
+     foreach(tr kp when(tr errset(deRegUserTriggers("schematic" nil nil tr)))))))
+  s->triggersSaved = nil s->origMenuTrig = nil s->origMenuTrigList = nil
+  when(isCallable('hiGetWindowList) && isCallable('hiGetBannerMenus) && isCallable('hiDeleteBannerMenu)
+   wins = car(errset(hiGetWindowList()))
+   foreach(w wins
+    menus = car(errset(hiGetBannerMenus(w)))
+    when(listp(menus) && (idx = vpwlVisIdx('vpwlVisMenu menus))
+     errset(hiDeleteBannerMenu(w idx))))) t))
+
+procedure(vpwlVisRemoveStandaloneBindKeys()
+ let((s cur)
+  s = vpwlVisState
+  when(isCallable('hiGetBindKey) && isCallable('hiSetBindKey)
+   foreach(e s->origBindKeys
+    when(stringp(car(e)) && stringp(cadr(e))
+     cur = car(errset(hiGetBindKey(car(e) "<Key>q")))
+     when(cur == "vpwlVisEditPropOrVisual()"
+      errset(hiSetBindKey(car(e) "<Key>q" cadr(e)))))))
+  s->bindkeysSaved = nil s->origBindKeys = nil t))
 
 procedure(vpwlVisInstall()
- let((s menu ai curT curL origT r menus hIdx trimmed prefixes saved orig)
-  s = vpwlVisState menu = vpwlVisEnsureMenu()
-  when((ai = deGetAppInfo("schematic"))
-   curT = ai->userMenuTrigger curL = ai->userMenuTrigList
-   unless(s->triggersSaved
-    s->origMenuTrig = if(curT && curT != 'vpwlVisMenuTrigger then curT else nil)
-    s->origMenuTrigList = remove('vpwlVisMenuTrigger copy(curL))
-    s->triggersSaved = t)
-   unless(curT == 'vpwlVisMenuTrigger || member('vpwlVisMenuTrigger curL)
-    deRegUserTriggers("schematic" nil 'vpwlVisMenuTrigger nil))
-   ai = deGetAppInfo("schematic") origT = s->origMenuTrig
-   s->multiMenuTriggers = if(origT then if(member(origT ai->userMenuTrigList) then t else nil) else t))
-  foreach(w hiGetWindowList()
-   r = errset(deGetViewType(w))
-   when((r && member(car(r) '("schematic" "schematicXL" "artist-schematic" "explorer-schematic" "maestro-schematic"))) ||
-    member(hiGetAppType(w) '("Schematics" "Schematics XL"))
-    menus = hiGetBannerMenus(w)
-    unless(member('vpwlVisMenu menus)
-     hIdx = vpwlVisIdx('ciwvHelpMenu menus)
-     errset(hiInsertBannerMenu(w menu if(hIdx then hIdx else length(menus)))))))
-  trimmed = mapcar('vpwlVisTrim setof(p hiGetBindKeyPrefixList() stringp(p)))
-  prefixes = setof(c '("Schematics" "Schematics XL" "Schematics_XL") member(c trimmed))
-  unless(s->bindkeysSaved
-   foreach(pref prefixes
-    orig = hiGetBindKey(pref "<Key>q")
-    when(stringp(orig) && orig != "vpwlVisEditPropOrVisual()" saved = cons(list(pref orig) saved)))
-   s->origBindKeys = reverse(saved) s->bindkeysSaved = t)
-  foreach(pref prefixes hiSetBindKey(pref "<Key>q" "vpwlVisEditPropOrVisual()"))
+ let((s useAvsMenu useAvsQ menu ai curT curL origT r menus hIdx trimmed prefixes saved orig wins)
+  s = vpwlVisState
+  useAvsMenu = and(boundp('avsUnifiedMenuActive) avsUnifiedMenuActive isCallable('avsRegisterSkill))
+  useAvsQ = and(boundp('avsUnifiedMenuActive) avsUnifiedMenuActive isCallable('avsRegisterQHandler))
+  if(useAvsMenu then
+   vpwlVisRemoveStandaloneMenu()
+   s->useAvsMenu = t
+   avsRegisterSkill(list(nil
+    'id          'vpwl_visual_editor
+    'label       "VPWL Visual Editor"
+    'version     "3.0"
+    'description "Interactive waveform editor for analogLib/vpwl and vpwlf"
+    'itemsFn     'vpwlVisUnifiedMenuItems
+    'enableFn    'vpwlVisEnable
+    'disableFn   'vpwlVisDisable
+    'helpText    vpwlVisHelpText()
+    'enabled     t))
+  else
+   s->useAvsMenu = nil
+   when(isCallable('hiGraphicMode) && car(errset(hiGraphicMode()))
+    menu = vpwlVisEnsureMenu()
+    when(isCallable('deGetAppInfo) && isCallable('deRegUserTriggers) && (ai = car(errset(deGetAppInfo("schematic"))))
+     curT = ai->userMenuTrigger curL = ai->userMenuTrigList
+     unless(s->triggersSaved
+      s->origMenuTrig = if(curT && curT != 'vpwlVisMenuTrigger then curT else nil)
+      s->origMenuTrigList = remove('vpwlVisMenuTrigger copy(curL))
+      s->triggersSaved = t)
+     unless(curT == 'vpwlVisMenuTrigger || member('vpwlVisMenuTrigger curL)
+      errset(deRegUserTriggers("schematic" nil 'vpwlVisMenuTrigger nil)))
+     ai = car(errset(deGetAppInfo("schematic"))) origT = s->origMenuTrig
+     s->multiMenuTriggers = if(origT then if(member(origT ai->userMenuTrigList) then t else nil) else t))
+    when(menu && isCallable('hiGetWindowList) && isCallable('hiGetBannerMenus) && isCallable('hiInsertBannerMenu)
+     wins = car(errset(hiGetWindowList()))
+     foreach(w wins
+      r = if(isCallable('deGetViewType) then errset(deGetViewType(w)) else nil)
+      when((r && member(car(r) '("schematic" "schematicXL" "artist-schematic" "explorer-schematic" "maestro-schematic"))) ||
+       (isCallable('hiGetAppType) && member(car(errset(hiGetAppType(w))) '("Schematics" "Schematics XL")))
+       menus = car(errset(hiGetBannerMenus(w)))
+       when(listp(menus) && !member('vpwlVisMenu menus)
+        hIdx = vpwlVisIdx('ciwvHelpMenu menus)
+        errset(hiInsertBannerMenu(w menu if(hIdx then hIdx else length(menus))))))))))
+  if(useAvsQ then
+   vpwlVisRemoveStandaloneBindKeys()
+   s->useAvsQ = t
+   avsRegisterQHandler('vpwl_visual_editor 'vpwlVisHandleQ 50)
+  else
+   s->useAvsQ = nil
+   when(isCallable('hiGraphicMode) && car(errset(hiGraphicMode())) &&
+        isCallable('hiGetBindKeyPrefixList) && isCallable('hiGetBindKey) && isCallable('hiSetBindKey)
+    trimmed = mapcar('vpwlVisTrim setof(p car(errset(hiGetBindKeyPrefixList())) stringp(p)))
+    prefixes = setof(c '("Schematics" "Schematics XL" "Schematics_XL") member(c trimmed))
+    unless(s->bindkeysSaved
+     foreach(pref prefixes
+      orig = car(errset(hiGetBindKey(pref "<Key>q")))
+      when(stringp(orig) && orig != "vpwlVisEditPropOrVisual()" saved = cons(list(pref orig) saved)))
+     s->origBindKeys = reverse(saved) s->bindkeysSaved = t)
+    foreach(pref prefixes errset(hiSetBindKey(pref "<Key>q" "vpwlVisEditPropOrVisual()")))))
   vpwlVisInstallCdfHook()
   s->installed = t
-  printf("VPWL Visual Editor installed (select vpwl/vpwlf + press 'q' or use VPWL Editor menu).\n") t))
+  printf("VPWL Visual Editor installed (%s).\n"
+   if(useAvsMenu then "select vpwl/vpwlf + press 'q' or use AwesomeSkills menu"
+    else "select vpwl/vpwlf + press 'q' or use VPWL Editor menu")) t))
+
+procedure(vpwlVisEnable()
+ vpwlVisInstall())
+
+procedure(vpwlVisDisable()
+ let((s)
+  s = vpwlVisState vpwlVisStopGui() vpwlVisRemoveCdfHook()
+  when(s->useAvsQ && isCallable('avsUnregisterQHandler)
+   avsUnregisterQHandler('vpwl_visual_editor))
+  vpwlVisRemoveStandaloneBindKeys()
+  vpwlVisRemoveStandaloneMenu()
+  when(s->useAvsMenu && isCallable('avsMarkSkillDisabled)
+   avsMarkSkillDisabled('vpwl_visual_editor))
+  s->useAvsQ = nil s->useAvsMenu = nil
+  s->installed = nil s->switchPos = nil s->rawCdfTries = nil
+  t))
 
 procedure(vpwlVisUninstall()
- let((s ai ka km kp idx)
-  s = vpwlVisState vpwlVisStopGui() vpwlVisRemoveCdfHook()
-  foreach(e s->origBindKeys
-   when(stringp(car(e)) && stringp(cadr(e)) errset(hiSetBindKey(car(e) "<Key>q" cadr(e)))))
-  s->bindkeysSaved = nil s->origBindKeys = nil
-  when((ai = deGetAppInfo("schematic"))
-   ka = or(copy(ai->userAppTrigList) when(ai->userAppTrigger list(ai->userAppTrigger)))
-   km = or(remove('vpwlVisMenuTrigger copy(ai->userMenuTrigList))
-    when(ai->userMenuTrigger && ai->userMenuTrigger != 'vpwlVisMenuTrigger list(ai->userMenuTrigger))
-    copy(s->origMenuTrigList))
-   kp = or(copy(ai->userPostInstallTrigList) when(ai->userPostInstallTrigger list(ai->userPostInstallTrigger)))
-   deUnRegUserTriggers("schematic")
-   foreach(tr ka deRegUserTriggers("schematic" tr nil nil))
-   foreach(tr km deRegUserTriggers("schematic" nil tr nil))
-   foreach(tr kp deRegUserTriggers("schematic" nil nil tr)))
-  s->triggersSaved = nil s->origMenuTrig = nil s->origMenuTrigList = nil
-  foreach(w hiGetWindowList()
-   when((idx = vpwlVisIdx('vpwlVisMenu hiGetBannerMenus(w))) errset(hiDeleteBannerMenu(w idx))))
-  s->installed = nil s->switchPos = nil s->rawCdfTries = nil
-  printf("VPWL Visual Editor uninstalled cleanly.\n") t))
+ vpwlVisDisable()
+ printf("VPWL Visual Editor uninstalled cleanly.\n") t)
 
 vpwlVisInstall()
