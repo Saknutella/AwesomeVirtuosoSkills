@@ -436,42 +436,67 @@ def run_gtk_gui(cfg: dict, auto_submit_ms=None, test_text=None):
     window.cn-dialog button:disabled { background-color: #303236; color: #888c94; border-color: #42454a; }
     window.cn-dialog button label { color: #f1f3f4; }
     window.cn-dialog button:disabled label { color: #888c94; }
-    window.cn-dialog combobox button.combo { background-image: none; background-color: #1e1f22; color: #f1f3f4; border: 1px solid #55585a; }
+    window.cn-dialog combobox button.combo { background-image: none; background-color: #1e1f22; color: #f1f3f4; border: 1px solid #55585a; box-shadow: none; text-shadow: none; }
     window.cn-dialog combobox button.combo:hover { background-color: #2a2c30; }
     window.cn-dialog combobox button.combo:disabled { background-color: #242629; color: #888c94; border-color: #3f4247; }
-    window.cn-dialog combobox cellview { color: #f1f3f4; }
+    window.cn-dialog combobox cellview,
+    window.cn-dialog combobox button.combo arrow { color: #f1f3f4; }
     window.cn-dialog combobox:disabled cellview,
-    window.cn-dialog combobox button.combo:disabled cellview { color: #888c94; }
+    window.cn-dialog combobox button.combo:disabled cellview,
+    window.cn-dialog combobox button.combo:disabled arrow { color: #888c94; }
     window.cn-dialog button.suggested-action { background-image: none; background-color: #3574f0; color: #ffffff; border: 1px solid #4c86f7; font-weight: bold; }
     window.cn-dialog button.suggested-action:hover { background-color: #4280f5; }
     window.cn-dialog button.suggested-action label { color: #ffffff; }
-    menu, .menu, window.popup, window.popup menu, popover, popover.menu {
+    menu, .menu, window.popup, window.popup decoration, window.popup menu,
+    combobox window.popup, combobox window.popup menu,
+    window.popup scrolledwindow, window.popup viewport,
+    popover, popover.menu, popover.background {
         background-image: none;
         background-color: #2b2d30;
         color: #f0f2f5;
         border: 1px solid #4a4d52;
+        box-shadow: none;
     }
-    menu menuitem, .menu menuitem, window.popup menuitem, popover menuitem {
+    menu > arrow, window.popup menu > arrow {
         background-image: none;
-        background-color: transparent;
+        background-color: #2b2d30;
+        color: #dfe1e5;
+    }
+    menu menuitem, .menu menuitem, window.popup menuitem,
+    combobox window.popup menuitem, popover menuitem {
+        background-image: none;
+        background-color: #2b2d30;
         color: #f0f2f5;
     }
-    menu menuitem label, .menu menuitem label,
-    menu menuitem cellview, .menu menuitem cellview,
-    window.popup menuitem label, window.popup menuitem cellview,
-    popover menuitem label, popover menuitem cellview {
+    menu menuitem *, .menu menuitem *,
+    window.popup menuitem *, combobox window.popup menuitem *,
+    popover menuitem * {
         color: #f0f2f5;
+    }
+    menu menuitem:disabled, .menu menuitem:disabled,
+    window.popup menuitem:disabled, window.popup menuitem:disabled * {
+        color: #888c94;
     }
     menu menuitem:hover, .menu menuitem:hover,
-    window.popup menuitem:hover, popover menuitem:hover {
+    window.popup menuitem:hover, combobox window.popup menuitem:hover,
+    popover menuitem:hover {
         background-image: none;
         background-color: #2b79d7;
         color: #ffffff;
     }
-    menu menuitem:hover label, .menu menuitem:hover label,
-    menu menuitem:hover cellview, .menu menuitem:hover cellview,
-    window.popup menuitem:hover label, window.popup menuitem:hover cellview,
-    popover menuitem:hover label, popover menuitem:hover cellview {
+    menu menuitem:hover *, .menu menuitem:hover *,
+    window.popup menuitem:hover *, combobox window.popup menuitem:hover *,
+    popover menuitem:hover * {
+        color: #ffffff;
+    }
+    window.popup treeview.view, combobox window.popup treeview.view {
+        background-image: none;
+        background-color: #2b2d30;
+        color: #f0f2f5;
+    }
+    window.popup treeview.view:selected, combobox window.popup treeview.view:selected {
+        background-image: none;
+        background-color: #2b79d7;
         color: #ffffff;
     }
     """
@@ -481,7 +506,7 @@ def run_gtk_gui(cfg: dict, auto_submit_ms=None, test_text=None):
         Gtk.StyleContext.add_provider_for_screen(
             Gdk.Screen.get_default(),
             provider,
-            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+            Gtk.STYLE_PROVIDER_PRIORITY_USER,
         )
     except Exception:
         pass

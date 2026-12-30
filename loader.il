@@ -1276,16 +1276,16 @@ let((selfPath parts dir entry rec enabledCnt)
   foreach(sid avsState->skillOrder
     rec = avsGetSkillRecord(sid)
     when(rec && rec->enabled
-      if(rec->loaded then
-        when(avsCallableP(rec->enableFn)
-          errset(funcall(rec->enableFn) t)
-        )
-        enabledCnt = enabledCnt + 1
-      else
+      if(stringp(rec->path) && strlen(rec->path) > 0 then
         when(avsLoadSkillFile(rec)
           rec->loaded = t
           enabledCnt = enabledCnt + 1
         )
+      else
+        when(avsCallableP(rec->enableFn)
+          errset(funcall(rec->enableFn) t)
+        )
+        enabledCnt = enabledCnt + 1
       )
     )
   )
