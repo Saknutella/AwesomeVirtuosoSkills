@@ -29,7 +29,7 @@ unless(boundp('cnV2FigGroupSeq) && fixp(cnV2FigGroupSeq)
 )
 
 unless(boundp('cnV2DefaultFallback) && stringp(cnV2DefaultFallback)
-  cnV2DefaultFallback = "[CNNote] Install cnfont_v2 SKILL to view"
+  cnV2DefaultFallback = "[CNote] Install CNote SKILL to view"
 )
 
 unless(boundp('cnV2BBoxTable) && tablep(cnV2BBoxTable)
@@ -622,7 +622,7 @@ procedure(cnV2ResolveEngine(@optional (requested nil))
         else
           unless(cnV2NativeFallbackWarned
             cnV2NativeFallbackWarned = t
-            warn("[cnfont_v2] Native TrueType is not ready in this session; falling back to Pre-IC25.1 Vector Overlay.\n")
+            warn("[CNote] Native TrueType is not ready in this session; falling back to Pre-IC25.1 Vector Overlay.\n")
           )
           'overlay
         )
@@ -793,7 +793,7 @@ procedure(cnV2FitFallbackLabelInBox(lbl boxBBox)
     errset(lbl~>theLabel = cand)
 
     ;; Final verification; if still overhanging (extreme tiny box), fall back to concise "[CN]" / "."
-    foreach(shortStr list("[CNNote]" "[CN]" ".")
+    foreach(shortStr list("[CNote]" "[CN]" ".")
       lbb = car(errset(lbl~>bBox))
       when(dtpr(lbb) && length(lbb) == 2
         lx0 = float(min(caar(lbb) caadr(lbb)))
@@ -1554,7 +1554,7 @@ procedure(cnV2Status(@optional (silent nil))
     let((slotSum)
       slotSum = if(isCallable('cnV2NativeSlotSummary) then car(errset(cnV2NativeSlotSummary())) else nil)
       lines = list(
-        "=== CN Note Status (Unified IC25.1+ Native TTF / Pre-IC25.1 Vector Overlay) ==="
+        "=== CNote Status (Unified IC25.1+ Native TTF / Pre-IC25.1 Vector Overlay) ==="
         sprintf(nil "Root Dir         : %s" cnV2RootDir)
         sprintf(nil "Virtuoso         : %s" ver)
         sprintf(nil "Render Engine    : %s -> %s" symbolToString(reqEng) symbolToString(effEng))

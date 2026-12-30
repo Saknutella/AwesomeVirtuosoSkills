@@ -46,6 +46,10 @@ unless(boundp('cnV2CacheDir)
   cnV2CacheDir = nil
 )
 
+unless(boundp('cnV2RealpathCache) && tablep(cnV2RealpathCache)
+  cnV2RealpathCache = makeTable('cnV2RealpathCache nil)
+)
+
 procedure(cnV2GetToolsDir()
   if(boundp('cnV2ToolsDir) && stringp(cnV2ToolsDir) && strlen(cnV2ToolsDir) > 0 then
     cnV2ToolsDir
@@ -155,8 +159,116 @@ procedure(cnV2ParseMetaAlist(metaAlist)
 ;; 3. External Font Registry
 ;; ----------------------------------------------------------------------------
 
+procedure(cnV2RunReadlink(target)
+  prog((cmd cid chunks chunk done tries out line)
+    unless(stringp(target) && strlen(target) > 0 &&
+           isCallable('ipcBeginProcess) && isCallable('ipcWaitForProcess) &&
+           isCallable('ipcReadProcess) && isCallable('ipcKillProcess)
+      return(nil)
+    )
+    cmd = sprintf(nil "readlink -f '%s' 2>/dev/null" target)
+    cid = car(errset(ipcBeginProcess(cmd)))
+    unless(cid return(nil))
+    errset(ipcWaitForProcess(cid))
+    chunks = nil
+    done = nil
+    tries = 0
+    while(!done && tries < 5
+      chunk = car(errset(ipcReadProcess(cid 1)))
+      cond(
+        (stringp(chunk) && strlen(chunk) > 0 chunks = cons(chunk chunks))
+        (null(chunk) done = t)
+        (t when(!isCallable('ipcIsAliveProcess) || !car(errset(ipcIsAliveProcess(cid))) done = t))
+      )
+      tries = tries + 1
+    )
+    errset(ipcKillProcess(cid))
+    out = buildString(reverse(chunks) "")
+    when(stringp(out) && strlen(out) > 0
+      line = car(parseString(out "\r\n"))
+      when(stringp(line) && strlen(line) > 0
+        return(line)
+      )
+    )
+    return(nil)
+  )
+)
+
+procedure(cnV2ResolveSymlinkPath(path)
+  prog((cached slashPos dirPart basePart dirReal resolved)
+    unless(stringp(path) && strlen(path) > 0
+      return(path)
+    )
+    cached = cnV2RealpathCache[path]
+    when(stringp(cached)
+      return(cached)
+    )
+    unless(isFile(path) || isDir(path) || (isCallable('isLink) && car(errset(isLink(path))))
+      return(path)
+    )
+    ; If file itself is a symlink, resolve directly; otherwise cache parent dir realpath once!
+    if(isCallable('isLink) && car(errset(isLink(path))) then
+      resolved = cnV2RunReadlink(path)
+    else
+      slashPos = rindex(path "/")
+      if(slashPos && strlen(path) > strlen(slashPos) then
+        dirPart = substring(path 1 strlen(path) - strlen(slashPos))
+        basePart = substring(slashPos 2 strlen(slashPos) - 1)
+        dirReal = cnV2RealpathCache[dirPart]
+        unless(stringp(dirReal)
+          dirReal = or(cnV2RunReadlink(dirPart) dirPart)
+          cnV2RealpathCache[dirPart] = dirReal
+        )
+        resolved = strcat(dirReal "/" basePart)
+      else
+        resolved = or(cnV2RunReadlink(path) path)
+      )
+    )
+    unless(stringp(resolved) && strlen(resolved) > 0
+      resolved = path
+    )
+    cnV2RealpathCache[path] = resolved
+    return(resolved)
+  )
+)
+
+procedure(cnV2CanonicalFontPath(path)
+  let((p)
+    if(stringp(path) && strlen(path) > 0 then
+      p = if(isCallable('simplifyFilename) then car(errset(simplifyFilename(path))) else path)
+      unless(stringp(p) && strlen(p) > 0 p = path)
+      cnV2ResolveSymlinkPath(p)
+    else
+      ""
+    )
+  )
+)
+
+; Find an already-registered fontKey matching canonical (ttfPath, ttcIndex), or nil.
+procedure(cnV2FindRegisteredFontByPath(ttfPath @optional (ttcIndex 0))
+  prog((targetCanon idx k cfg cfgIdx)
+    unless(stringp(ttfPath) && strlen(ttfPath) > 0
+      return(nil)
+    )
+    targetCanon = cnV2CanonicalFontPath(ttfPath)
+    idx = if(fixp(ttcIndex) && ttcIndex >= 0 then ttcIndex else 0)
+    foreach(k cnV2FontOrder
+      cfg = cnV2Fonts[k]
+      when(dtpr(cfg) && stringp(cfg->ttfPath)
+        cfgIdx = if(fixp(cfg->ttcIndex) && cfg->ttcIndex >= 0 then cfg->ttcIndex else 0)
+        when(cfgIdx == idx && cnV2CanonicalFontPath(cfg->ttfPath) == targetCanon
+          return(k)
+        )
+      )
+    )
+    return(nil)
+  )
+)
+
+; Register an external font (deduplicating by canonical path + ttcIndex).
+; Returns the canonical fontKey string (existing key if deduplicated, or fontKey if new).
 procedure(cnV2RegisterFont(fontKey ttfPath @key (ttcIndex 0) (strokeCache nil) (solidCache nil) (psName nil))
-  prog((idx sCache fCache psStr entry kStroke kSolid)
+  prog((idx canonPath existingKey existingCfg sCache fCache psStr entry kStroke kSolid)
     unless(stringp(fontKey) && strlen(fontKey) > 0
       warn("cnV2RegisterFont: fontKey must be a non-empty string: %L\n" fontKey)
       return(nil)
@@ -166,6 +278,20 @@ procedure(cnV2RegisterFont(fontKey ttfPath @key (ttcIndex 0) (strokeCache nil) (
       return(nil)
     )
     idx = if(fixp(ttcIndex) && ttcIndex >= 0 then ttcIndex else 0)
+    canonPath = cnV2CanonicalFontPath(ttfPath)
+    psStr = if(stringp(psName) && strlen(psName) > 0 then psName else nil)
+
+    ; Deduplicate by canonical path + ttcIndex so picking an already-registered file
+    ; returns the existing fontKey (e.g. "chill-bitmap") instead of creating duplicates!
+    existingKey = cnV2FindRegisteredFontByPath(canonPath idx)
+    when(stringp(existingKey)
+      existingCfg = cnV2Fonts[existingKey]
+      when(dtpr(existingCfg) && stringp(psStr) && null(existingCfg->psName)
+        putprop(existingCfg psStr 'psName)
+      )
+      return(existingKey)
+    )
+
     sCache = if(stringp(strokeCache) && strlen(strokeCache) > 0 then
                strokeCache
              else
@@ -176,11 +302,10 @@ procedure(cnV2RegisterFont(fontKey ttfPath @key (ttcIndex 0) (strokeCache nil) (
              else
                sprintf(nil "%s/%s_solid.vdat" cnV2GetCacheDir() fontKey)
              )
-    psStr = if(stringp(psName) && strlen(psName) > 0 then psName else nil)
 
     entry = list(nil
       'fontKey fontKey
-      'ttfPath ttfPath
+      'ttfPath canonPath
       'ttcIndex idx
       'strokeCache sCache
       'solidCache fCache
@@ -205,7 +330,7 @@ procedure(cnV2RegisterFont(fontKey ttfPath @key (ttcIndex 0) (strokeCache nil) (
       errset(cnV2NativeOnFontRegistered(fontKey))
     )
 
-    return(entry)
+    return(fontKey)
   )
 )
 
@@ -421,6 +546,10 @@ procedure(cnV2ListFonts()
     )
     reverse(out)
   )
+)
+
+procedure(cnV2ListFontKeys()
+  cnV2ListFonts()
 )
 
 procedure(cnV2CountLoadedGlyphs(fontKey style)

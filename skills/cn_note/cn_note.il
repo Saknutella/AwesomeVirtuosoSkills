@@ -1,5 +1,5 @@
 ;;; ============================================================================
-;;; cn_note.il - CN Note (Single-File Drop-In Bundle for Cadence Virtuoso)
+;;; cn_note.il - CNote (Single-File Drop-In Bundle for Cadence Virtuoso)
 ;;; ============================================================================
 ;;; Automatic Compatibility Layer for Virtuoso Schematic Chinese Notes:
 ;;;   - Universal OA storage (tight figGroup box + fitted ASCII fallback)
@@ -47,7 +47,7 @@ unless(boundp('cnV2FigGroupSeq) && fixp(cnV2FigGroupSeq)
 )
 
 unless(boundp('cnV2DefaultFallback) && stringp(cnV2DefaultFallback)
-  cnV2DefaultFallback = "[CNNote] Install cnfont_v2 SKILL to view"
+  cnV2DefaultFallback = "[CNote] Install CNote SKILL to view"
 )
 
 unless(boundp('cnV2BBoxTable) && tablep(cnV2BBoxTable)
@@ -640,7 +640,7 @@ procedure(cnV2ResolveEngine(@optional (requested nil))
         else
           unless(cnV2NativeFallbackWarned
             cnV2NativeFallbackWarned = t
-            warn("[cnfont_v2] Native TrueType is not ready in this session; falling back to Pre-IC25.1 Vector Overlay.\n")
+            warn("[CNote] Native TrueType is not ready in this session; falling back to Pre-IC25.1 Vector Overlay.\n")
           )
           'overlay
         )
@@ -811,7 +811,7 @@ procedure(cnV2FitFallbackLabelInBox(lbl boxBBox)
     errset(lbl~>theLabel = cand)
 
     ;; Final verification; if still overhanging (extreme tiny box), fall back to concise "[CN]" / "."
-    foreach(shortStr list("[CNNote]" "[CN]" ".")
+    foreach(shortStr list("[CNote]" "[CN]" ".")
       lbb = car(errset(lbl~>bBox))
       when(dtpr(lbb) && length(lbb) == 2
         lx0 = float(min(caar(lbb) caadr(lbb)))
@@ -1572,7 +1572,7 @@ procedure(cnV2Status(@optional (silent nil))
     let((slotSum)
       slotSum = if(isCallable('cnV2NativeSlotSummary) then car(errset(cnV2NativeSlotSummary())) else nil)
       lines = list(
-        "=== CN Note Status (Unified IC25.1+ Native TTF / Pre-IC25.1 Vector Overlay) ==="
+        "=== CNote Status (Unified IC25.1+ Native TTF / Pre-IC25.1 Vector Overlay) ==="
         sprintf(nil "Root Dir         : %s" cnV2RootDir)
         sprintf(nil "Virtuoso         : %s" ver)
         sprintf(nil "Render Engine    : %s -> %s" symbolToString(reqEng) symbolToString(effEng))
@@ -1670,6 +1670,9 @@ unless(boundp('cnV2NativeUnpackedMap) && tablep(cnV2NativeUnpackedMap)
 )
 unless(boundp('cnV2NativeFontsDir)
   cnV2NativeFontsDir = nil
+)
+unless(boundp('cnV2NativeUserAssignedSlots)
+  cnV2NativeUserAssignedSlots = nil
 )
 
 ; Built-in Virtuoso font names (IDs 1..24) that never invoke Fontconfig
@@ -1943,7 +1946,11 @@ procedure(cnV2NativeTrimStr(str)
 procedure(cnV2NativeCanonPath(path)
   let((c)
     if(stringp(path) && strlen(path) > 0 then
-      c = if(isCallable('simplifyFilename) then car(errset(simplifyFilename(path))) else path)
+      c = if(isCallable('cnV2CanonicalFontPath) then
+            car(errset(cnV2CanonicalFontPath(path)))
+          else
+            if(isCallable('simplifyFilename) then car(errset(simplifyFilename(path))) else path)
+          )
       if(stringp(c) && strlen(c) > 0 then c else path)
     else
       ""
@@ -2554,12 +2561,77 @@ procedure(cnV2NativeDiscoverMapping(@optional (fcPath nil))
   )
 )
 
+; Extract <dir>...</dir> paths from an active Fontconfig XML file so hot-reloads
+; can immediately recognize already-unpacked single-face .otf/.ttf files.
+procedure(cnV2NativeExtractDirsFromFc(fcPath)
+  prog((port line p1 rest p2 dirPath dirs)
+    unless(stringp(fcPath) && isFile(fcPath)
+      return(nil)
+    )
+    port = car(errset(infile(fcPath)))
+    unless(port return(nil))
+    dirs = nil
+    while(gets(line port)
+      p1 = index(line "<dir>")
+      when(p1
+        rest = substring(p1 6 strlen(p1) - 5)
+        p2 = index(rest "</dir>")
+        when(p2
+          dirPath = cnV2NativeTrimStr(substring(rest 1 strlen(rest) - strlen(p2)))
+          when(strlen(dirPath) > 0 && isDir(dirPath) && !member(dirPath dirs)
+            dirs = cons(dirPath dirs)
+          )
+        )
+      )
+    )
+    close(port)
+    return(reverse(dirs))
+  )
+)
+
+; Re-hydrate cnV2NativeUnpackedMap from any <dir> already referenced by active FONTCONFIG_FILE
+; (so hot-reload over an already-initialized session finds previously unpacked .otf faces).
+procedure(cnV2NativeHydrateUnpackedFromActiveFc()
+  let((curFc dirs d fkeys fk cfg idx stem otfCand ttfCand flen)
+    curFc = car(errset(getShellEnvVar("FONTCONFIG_FILE")))
+    dirs = cnV2NativeExtractDirsFromFc(curFc)
+    when(dtpr(dirs) && isCallable('cnV2ListFonts) && boundp('cnV2Fonts) && tablep(cnV2Fonts)
+      unless(stringp(cnV2NativeFontsDir) && isDir(cnV2NativeFontsDir)
+        cnV2NativeFontsDir = car(dirs)
+      )
+      fkeys = car(errset(cnV2ListFonts()))
+      foreach(d dirs
+        foreach(fk fkeys
+          cfg = cnV2Fonts[fk]
+          when(dtpr(cfg) && stringp(cfg->ttfPath) && index(lowerCase(cfg->ttfPath) ".ttc") &&
+               null(cnV2NativeUnpackedMap[fk])
+            idx = if(fixp(cfg->ttcIndex) && cfg->ttcIndex >= 0 then cfg->ttcIndex else 0)
+            stem = sprintf(nil "cn_%s_idx%d" cnV2NativeSanitizeStem(fk) idx)
+            otfCand = sprintf(nil "%s/%s.otf" d stem)
+            ttfCand = sprintf(nil "%s/%s.ttf" d stem)
+            cond(
+              (isFile(otfCand) && numberp(flen = car(errset(fileLength(otfCand)))) && flen > 1024
+                cnV2NativeUnpackedMap[fk] = otfCand
+              )
+              (isFile(ttfCand) && numberp(flen = car(errset(fileLength(ttfCand)))) && flen > 1024
+                cnV2NativeUnpackedMap[fk] = ttfCand
+              )
+            )
+          )
+        )
+      )
+    )
+    t
+  )
+)
+
 ; Sync cnV2NativeSlotToPs / cnV2NativeSlotToKey / cnV2NativeSlotMap from active mapping
 procedure(cnV2NativeSyncSlotMapFromCurrentMapping()
   prog((curMap pairs p slot ps fkeys fk fontPs matchSlot)
     unless(cnV2NativeSupportedP()
       return(nil)
     )
+    cnV2NativeHydrateUnpackedFromActiveFc()
     curMap = car(errset(envGetVal("graphic" "fontsOverrideMapping")))
     unless(stringp(curMap) && strlen(curMap) > 0
       return(nil)
@@ -2577,14 +2649,13 @@ procedure(cnV2NativeSyncSlotMapFromCurrentMapping()
         cnV2NativeSlotToPs[slot] = ps
       )
     )
-    when(null(cnV2NativePathToPs->?)
-      cnV2NativeScanFcFonts()
-    )
+    cnV2NativeScanFcFonts()
     cnV2NativeClearTable(cnV2NativeSlotMap)
     fkeys = if(isCallable('cnV2ListFonts) then car(errset(cnV2ListFonts())) else nil)
     foreach(fk fkeys
       fontPs = cnV2NativePsForFontKey(fk nil)
       when(stringp(fontPs)
+        when(isCallable('cnV2SetFontPsName) cnV2SetFontPsName(fk fontPs))
         matchSlot = nil
         foreach(slot cnV2NativeAllSlots
           when(null(matchSlot) && cnV2NativeSlotToPs[slot] == fontPs
@@ -2599,7 +2670,7 @@ procedure(cnV2NativeSyncSlotMapFromCurrentMapping()
         )
       )
     )
-    ; Ensure default sarasa-regular / sarasa-bold work even with custom user external mapping
+    ; Ensure default sarasa-regular / sarasa-bold link cleanly even with custom user mapping
     when(null(cnV2NativeSlotMap["sarasa-regular"]) && stringp(cnV2NativeSlotToPs["stick"])
       cnV2NativeSlotMap["sarasa-regular"] = "stick"
       unless(cnV2NativeSlotToKey["stick"] cnV2NativeSlotToKey["stick"] = "sarasa-regular")
@@ -2612,21 +2683,150 @@ procedure(cnV2NativeSyncSlotMapFromCurrentMapping()
   )
 )
 
-procedure(cnV2NativeOnFontRegistered(fontKey)
-  when(stringp(fontKey) && tablep(cnV2NativeSlotMap)
-    remove(fontKey cnV2NativeSlotMap)
+; Preserve valid unique existing slot assignments on hot reload over a partial or legacy
+; mapping (e.g. 2-slot stick/roman or legacy 4-slot duplicate stick/roman/gothic/fixed),
+; reclaim redundant legacy duplicates of stick, and auto-fill remaining unused OA slots
+; with all Fontconfig-eligible discovered fonts!
+procedure(cnV2NativeAutoFillUnusedSlots()
+  prog((stickPs slot ps preferredPairs pair fk targetSlot fkeys freeSlot curMap newMap)
+    unless(cnV2NativeSupportedP() && cnV2NativeCurrentFcSafeP()
+      return(nil)
+    )
+    when(cnV2NativeUserAssignedSlots
+      return(nil)
+    )
+
+    ; 1. Reclaim legacy redundant duplicate slots (e.g. old gothic/fixed copying stick's PS name)
+    stickPs = cnV2NativeSlotToPs["stick"]
+    when(stringp(stickPs) && strlen(stickPs) > 0
+      foreach(slot list("gothic" "fixed" "euroStyle" "milSpec" "script" "swedish")
+        when(cnV2NativeSlotToPs[slot] == stickPs && null(cnV2NativeSlotToKey[slot])
+          remove(slot cnV2NativeSlotToPs)
+        )
+      )
+    )
+
+    ; 2. Fill preferred OA slots for eligible discovered fonts not yet assigned
+    preferredPairs = list(
+      list("sarasa-regular"  "stick")
+      list("sarasa-bold"     "roman")
+      list("noto-sc"         "gothic")
+      list("noto-serif-sc"   "fixed")
+      list("sarasa-semibold" "euroStyle")
+      list("chill-bitmap"    "milSpec")
+    )
+    foreach(pair preferredPairs
+      fk = car(pair)
+      targetSlot = cadr(pair)
+      when(!stringp(cnV2NativeSlotMap[fk])
+        ps = cnV2NativePsForFontKey(fk nil)
+        when(stringp(ps) && !member(ps cnV2NativePoisonedFonts)
+          freeSlot = nil
+          ; Reuse existing slot if identical PS name already mapped
+          foreach(slot cnV2NativeAllSlots
+            when(null(freeSlot) && cnV2NativeSlotToPs[slot] == ps
+              freeSlot = slot
+            )
+          )
+          ; Else prefer canonical targetSlot if free, or first unused slot
+          unless(freeSlot
+            if(null(cnV2NativeSlotToPs[targetSlot]) then
+              freeSlot = targetSlot
+            else
+              foreach(slot cnV2NativeAllSlots
+                when(null(freeSlot) && null(cnV2NativeSlotToPs[slot])
+                  freeSlot = slot
+                )
+              )
+            )
+          )
+          when(freeSlot
+            cnV2NativeSlotMap[fk] = freeSlot
+            unless(cnV2NativeSlotToKey[freeSlot]
+              cnV2NativeSlotToKey[freeSlot] = fk
+            )
+            cnV2NativeSlotToPs[freeSlot] = ps
+            when(isCallable('cnV2SetFontPsName) cnV2SetFontPsName(fk ps))
+          )
+        )
+      )
+    )
+
+    ; 3. Fill any other eligible registered fonts into remaining free slots
+    fkeys = if(isCallable('cnV2ListFonts) then car(errset(cnV2ListFonts())) else nil)
+    foreach(fk fkeys
+      when(!stringp(cnV2NativeSlotMap[fk])
+        ps = cnV2NativePsForFontKey(fk nil)
+        when(stringp(ps) && !member(ps cnV2NativePoisonedFonts)
+          freeSlot = nil
+          foreach(slot cnV2NativeAllSlots
+            when(null(freeSlot) && cnV2NativeSlotToPs[slot] == ps
+              freeSlot = slot
+            )
+          )
+          unless(freeSlot
+            foreach(slot cnV2NativeAllSlots
+              when(null(freeSlot) && null(cnV2NativeSlotToPs[slot])
+                freeSlot = slot
+              )
+            )
+          )
+          when(freeSlot
+            cnV2NativeSlotMap[fk] = freeSlot
+            unless(cnV2NativeSlotToKey[freeSlot]
+              cnV2NativeSlotToKey[freeSlot] = fk
+            )
+            cnV2NativeSlotToPs[freeSlot] = ps
+            when(isCallable('cnV2SetFontPsName) cnV2SetFontPsName(fk ps))
+          )
+        )
+      )
+    )
+
+    newMap = cnV2NativeBuildMappingString()
+    curMap = car(errset(envGetVal("graphic" "fontsOverrideMapping")))
+    when(stringp(newMap) && strlen(newMap) > 0 && newMap != curMap
+      cnV2NativeDiscoveredMap = newMap
+      cnV2NativeApply(newMap)
+      return(t)
+    )
+    return(nil)
   )
-  when(stringp(fontKey) && tablep(cnV2NativeUnpackedMap)
-    remove(fontKey cnV2NativeUnpackedMap)
-  )
-  t
 )
 
-; Attempt to claim a free OA slot dynamically for a newly registered single-face Fontconfig font.
-; Returns claimed OA slot string on success, or nil (marking 'cnV2HybridOverlay for Vector fallback).
+; Called by cnV2RegisterFont whenever a new fontKey is registered:
+; clears stale cache, unpacks .ttc face when fontsDir is available, and probes PS name
+; without forcefully hijacking an OA slot (respecting explicit cnV2NativeAssignSlots!).
+procedure(cnV2NativeOnFontRegistered(fontKey)
+  let((cfg ps)
+    when(stringp(fontKey)
+      when(tablep(cnV2NativeSlotMap) remove(fontKey cnV2NativeSlotMap))
+      when(tablep(cnV2NativeUnpackedMap) remove(fontKey cnV2NativeUnpackedMap))
+      cfg = when(boundp('cnV2Fonts) && tablep(cnV2Fonts) cnV2Fonts[fontKey])
+      when(dtpr(cfg) && stringp(cfg->ttfPath) && isFile(cfg->ttfPath)
+        when(index(lowerCase(cfg->ttfPath) ".ttc") && stringp(cnV2NativeFontsDir) && isDir(cnV2NativeFontsDir)
+          cnV2NativeUnpackRegisteredTtcs(cnV2NativeFontsDir)
+        )
+        when(cnV2NativeSupportedP() && cnV2NativeCurrentFcSafeP()
+          ps = cnV2NativePsForFontKey(fontKey t)
+          when(stringp(ps) && isCallable('cnV2SetFontPsName)
+            cnV2SetFontPsName(fontKey ps)
+          )
+        )
+      )
+    )
+    t
+  )
+)
+
+; Attempt to claim a free OA slot dynamically for a newly registered single-face Fontconfig font
+; (only when user has NOT taken explicit slot control via cnV2NativeAssignSlots).
 procedure(cnV2NativeClaimDynamicSlot(fontKey)
   prog((ps slot freeSlot newMap)
     unless(stringp(fontKey) && cnV2NativeIsReady()
+      return(nil)
+    )
+    when(cnV2NativeUserAssignedSlots
       return(nil)
     )
     ps = cnV2NativePsForFontKey(fontKey t)
@@ -2681,7 +2881,7 @@ procedure(cnV2NativeFontSlotForKey(fontKey @optional (style "stroke"))
     unless(cnV2NativeIsReady()
       return(nil)
     )
-    when(null(cnV2NativeSlotToPs->?)
+    when(null(cnV2NativeSlotToPs->?) && !cnV2NativeUserAssignedSlots
       cnV2NativeSyncSlotMapFromCurrentMapping()
     )
     fk = if(stringp(fontKey) && strlen(fontKey) > 0 then fontKey else "sarasa-regular")
@@ -2697,7 +2897,7 @@ procedure(cnV2NativeFontSlotForKey(fontKey @optional (style "stroke"))
       when(stringp(boldSlot)
         return(boldSlot)
       )
-      when(stringp(cnV2NativeSlotToPs["roman"])
+      when(stringp(cnV2NativeSlotToPs["roman"]) && !cnV2NativeUserAssignedSlots
         return("roman")
       )
     )
@@ -2706,7 +2906,7 @@ procedure(cnV2NativeFontSlotForKey(fontKey @optional (style "stroke"))
     when(stringp(slot)
       return(slot)
     )
-    when(slot == 'cnV2HybridOverlay
+    when(slot == 'cnV2HybridOverlay || slot == 'cnV2ExplicitUnmapped || cnV2NativeUserAssignedSlots
       return(nil)
     )
 
@@ -2717,7 +2917,7 @@ procedure(cnV2NativeFontSlotForKey(fontKey @optional (style "stroke"))
 ; Return ordered list of all 8 OA slots: list(list(oaSlot fontKey psName) ...)
 procedure(cnV2NativeGetSlotAssignments()
   let((out slot fk ps)
-    when(cnV2NativeIsReady() && null(cnV2NativeSlotToPs->?)
+    when(cnV2NativeIsReady() && null(cnV2NativeSlotToPs->?) && !cnV2NativeUserAssignedSlots
       cnV2NativeSyncSlotMapFromCurrentMapping()
     )
     out = nil
@@ -2733,47 +2933,110 @@ procedure(cnV2NativeGetSlotAssignments()
 )
 
 ; Return list of registered fontKeys eligible for graphic.fontsOverrideMapping
-; (verified Fontconfig-resolvable single-face PostScript name).
+; (verified resolvable by Virtuoso's current Fontconfig as a single-face font).
 procedure(cnV2NativeEligibleFonts()
-  let((fkeys out fk ps)
-    when(null(cnV2NativePathToPs->?)
+  let((fkeys out fk ps fcSafe)
+    fcSafe = and(cnV2NativeSupportedP() cnV2NativeCurrentFcSafeP()
+                 (!cnV2NativeStartupPoisoned || cnV2NativeForceReloadP()))
+    when(fcSafe
+      when(null(cnV2NativePathToPs->?)
+        cnV2NativeScanFcFonts()
+      )
+      fkeys = if(isCallable('cnV2ListFonts) then car(errset(cnV2ListFonts())) else nil)
+      out = nil
+      foreach(fk fkeys
+        ps = cnV2NativePsForFontKey(fk t)
+        when(stringp(ps) && !member(ps cnV2NativePoisonedFonts)
+          out = cons(fk out)
+        )
+      )
+      reverse(out)
+    )
+  )
+)
+
+; Structured Font Metadata API for cn_gui.py & cnv2_ui.il:
+; Returns list of (list key path ttcIdx psName eligible slot) in stable display order.
+procedure(cnV2NativeGetFontMetaList()
+  let((fkeys fcSafe natReady eff out fk cfg path ttcIdx ps eligible slot)
+    fcSafe = and(cnV2NativeSupportedP() cnV2NativeCurrentFcSafeP()
+                 (!cnV2NativeStartupPoisoned || cnV2NativeForceReloadP()))
+    natReady = cnV2NativeIsReady()
+    eff = if(isCallable('cnV2ResolveEngine) then car(errset(cnV2ResolveEngine())) else nil)
+    when(fcSafe && null(cnV2NativePathToPs->?)
       cnV2NativeScanFcFonts()
+    )
+    when(natReady && null(cnV2NativeSlotToPs->?) && !cnV2NativeUserAssignedSlots
+      cnV2NativeSyncSlotMapFromCurrentMapping()
     )
     fkeys = if(isCallable('cnV2ListFonts) then car(errset(cnV2ListFonts())) else nil)
     out = nil
     foreach(fk fkeys
-      ps = cnV2NativePsForFontKey(fk t)
-      when(stringp(ps) && !member(ps cnV2NativePoisonedFonts)
-        out = cons(fk out)
+      cfg = when(boundp('cnV2Fonts) && tablep(cnV2Fonts) cnV2Fonts[fk])
+      path = if(dtpr(cfg) && stringp(cfg->ttfPath) then cfg->ttfPath else "")
+      ttcIdx = if(dtpr(cfg) && fixp(cfg->ttcIndex) then cfg->ttcIndex else 0)
+      ps = if(fcSafe then cnV2NativePsForFontKey(fk t) else nil)
+      eligible = and(fcSafe stringp(ps) strlen(ps) > 0 !member(ps cnV2NativePoisonedFonts) t)
+      when(!stringp(ps) && dtpr(cfg) && stringp(cfg->psName)
+        ps = cfg->psName
       )
+      slot = when(natReady && eff == 'native
+               let((s)
+                 s = cnV2NativeSlotMap[fk]
+                 if(stringp(s) then s else nil)
+               )
+             )
+      out = cons(list(fk path ttcIdx ps eligible slot) out)
     )
     reverse(out)
   )
 )
 
-; Apply user-selected 8-slot assignment alist: '(("stick" "sarasa-regular") ("roman" "sarasa-bold") ...)
-; nil / "" / "(none)" unassigns a slot. Updates graphic.fontsOverrideMapping live and redraws all open schematics!
+; Apply full or partial 8-slot assignment alist: accepts BOTH '(("stick" "sarasa-regular") ...)
+; AND dotted-pair '(("stick" . "sarasa-regular") ("gothic" . nil) ...).
+; nil / "" / "(none)" explicitly unmaps that OA slot (releasing it back to stock Cadence).
+; Updates graphic.fontsOverrideMapping live and refreshes all open schematics!
 procedure(cnV2NativeAssignSlots(slotAlist)
-  prog((newKeyBySlot newPsBySlot entry slot fk ps mappingStr)
+  prog((newKeyBySlot newPsBySlot slot fk ps entry fkeys mappingStr)
     unless(cnV2NativeSupportedP()
       return(nil)
     )
     when(null(cnV2NativePathToPs->?)
       cnV2NativeScanFcFonts()
     )
+    when(null(cnV2NativeSlotToPs->?) && !cnV2NativeUserAssignedSlots
+      cnV2NativeSyncSlotMapFromCurrentMapping()
+    )
+
+    ; Start from current slot assignments so partial alists preserve untouched slots
     newKeyBySlot = makeTable('cnV2NewSlotKey nil)
     newPsBySlot = makeTable('cnV2NewSlotPs nil)
+    foreach(slot cnV2NativeAllSlots
+      when(stringp(cnV2NativeSlotToPs[slot])
+        newPsBySlot[slot] = cnV2NativeSlotToPs[slot]
+      )
+      when(stringp(cnV2NativeSlotToKey[slot])
+        newKeyBySlot[slot] = cnV2NativeSlotToKey[slot]
+      )
+    )
 
     foreach(entry slotAlist
       when(dtpr(entry) && stringp(car(entry)) && member(car(entry) cnV2NativeAllSlots)
         slot = car(entry)
-        fk = if(dtpr(cdr(entry)) then cadr(entry) else nil)
-        when(stringp(fk) && strlen(fk) > 0 && fk != "(none)"
-          ps = cnV2NativePsForFontKey(fk t)
-          when(stringp(ps) && !member(ps cnV2NativePoisonedFonts)
-            newKeyBySlot[slot] = fk
-            newPsBySlot[slot] = ps
-            when(isCallable('cnV2SetFontPsName) cnV2SetFontPsName(fk ps))
+        ; Support both (slot fk) 2-element list AND (slot . fk) dotted pair
+        fk = if(dtpr(cdr(entry)) then cadr(entry) else cdr(entry))
+        if(null(fk) || fk == "" || fk == "(none)" then
+          ; Explicitly unmap this OA slot (release back to stock Cadence)
+          remove(slot newKeyBySlot)
+          remove(slot newPsBySlot)
+        else
+          when(stringp(fk)
+            ps = cnV2NativePsForFontKey(fk t)
+            when(stringp(ps) && !member(ps cnV2NativePoisonedFonts)
+              newKeyBySlot[slot] = fk
+              newPsBySlot[slot] = ps
+              when(isCallable('cnV2SetFontPsName) cnV2SetFontPsName(fk ps))
+            )
           )
         )
       )
@@ -2786,13 +3049,24 @@ procedure(cnV2NativeAssignSlots(slotAlist)
     foreach(slot cnV2NativeAllSlots
       fk = newKeyBySlot[slot]
       ps = newPsBySlot[slot]
-      when(stringp(fk) && stringp(ps)
-        cnV2NativeSlotToKey[slot] = fk
+      when(stringp(ps) && strlen(ps) > 0
         cnV2NativeSlotToPs[slot] = ps
-        ; Preserve first assigned slot for each fontKey in canonical slot order
-        unless(stringp(cnV2NativeSlotMap[fk])
-          cnV2NativeSlotMap[fk] = slot
+        when(stringp(fk) && strlen(fk) > 0
+          cnV2NativeSlotToKey[slot] = fk
+          unless(stringp(cnV2NativeSlotMap[fk])
+            cnV2NativeSlotMap[fk] = slot
+          )
         )
+      )
+    )
+
+    ; Mark user explicit slot control and explicitly mark unmapped fonts so they stay
+    ; Vector Overlay instead of silently re-claiming released slots!
+    cnV2NativeUserAssignedSlots = t
+    fkeys = if(isCallable('cnV2ListFonts) then car(errset(cnV2ListFonts())) else nil)
+    foreach(fk fkeys
+      unless(stringp(cnV2NativeSlotMap[fk])
+        cnV2NativeSlotMap[fk] = 'cnV2ExplicitUnmapped
       )
     )
 
@@ -2801,7 +3075,7 @@ procedure(cnV2NativeAssignSlots(slotAlist)
       cnV2NativeDiscoveredMap = mappingStr
       cnV2NativeApply(mappingStr)
     else
-      ; All 8 slots cleared -> empty mapping (falls back safely to Vector Overlay)
+      ; All 8 slots unmapped -> clear override mapping cleanly (safe Vector Overlay fallback)
       cnV2NativeDiscoveredMap = nil
       errset(envSetVal("graphic" "fontsOverrideMapping" 'string ""))
       cnV2NativeInvalidateCache()
@@ -2820,7 +3094,7 @@ procedure(cnV2NativeFontBadge(fontKey)
   let((eff slot)
     eff = if(isCallable('cnV2ResolveEngine) then car(errset(cnV2ResolveEngine())) else nil)
     if(eff == 'native && cnV2NativeIsReady() then
-      when(null(cnV2NativeSlotToPs->?)
+      when(null(cnV2NativeSlotToPs->?) && !cnV2NativeUserAssignedSlots
         cnV2NativeSyncSlotMapFromCurrentMapping()
       )
       slot = when(stringp(fontKey) cnV2NativeSlotMap[fontKey])
@@ -2838,7 +3112,7 @@ procedure(cnV2NativeFontBadge(fontKey)
 procedure(cnV2NativeSlotSummary()
   let((parts slot fk ps)
     when(cnV2NativeIsReady()
-      when(null(cnV2NativeSlotToPs->?)
+      when(null(cnV2NativeSlotToPs->?) && !cnV2NativeUserAssignedSlots
         cnV2NativeSyncSlotMapFromCurrentMapping()
       )
       parts = nil
@@ -2911,6 +3185,7 @@ procedure(cnV2NativeRestore()
       cnV2NativeClearTable(cnV2NativeSlotMap)
       cnV2NativeClearTable(cnV2NativeSlotToKey)
       cnV2NativeClearTable(cnV2NativeSlotToPs)
+      cnV2NativeUserAssignedSlots = nil
       cnV2NativeInvalidateCache()
       cnV2NativeRedrawOpenWindows()
       t
@@ -3030,6 +3305,7 @@ procedure(cnV2NativeAutoInit()
     curMap = car(errset(envGetVal("graphic" "fontsOverrideMapping")))
     when(curEn && cnV2NativeCurrentFcSafeP() && stringp(curMap) && cnV2NativeCustomFontsInMapping(curMap)
       cnV2NativeSyncSlotMapFromCurrentMapping()
+      cnV2NativeAutoFillUnusedSlots()
       cnV2NativeInvalidateCache()
       cnV2ApplyMaxLabelSize()
       return(t)
@@ -3122,7 +3398,7 @@ procedure(cnV2NativeDiagnose()
         )
         (cnV2NativeStartupPoisoned && !forceReload
           ready  = nil
-          reason = "Startup Fontconfig was already poisoned before cn_note loaded (without CDS_FORCE_LOAD_FONT_CONFIG=1). Auto uses Vector Overlay."
+          reason = "Startup Fontconfig was already poisoned before CNote loaded (without CDS_FORCE_LOAD_FONT_CONFIG=1). Auto uses Vector Overlay."
         )
         (poisonedActive
           ready  = nil
@@ -3172,7 +3448,7 @@ procedure(cnV2NativeInstallGuide()
                   "( stick , Sarasa-UI-SC-Regular ) ( roman , Sarasa-UI-SC-Bold ) "
                 )
     buildString(list(
-      "=== CN Note - IC25.1+ Native TrueType Setup Guide ==="
+      "=== CNote - Native TrueType Setup Guide (IC25.1+) ==="
       ""
       sprintf(nil "Current Status: version=%s | supported=%L | vfSafe=%L | ready=%L"
         d->version d->supported d->vfSafe d->ready)
@@ -3181,13 +3457,13 @@ procedure(cnV2NativeInstallGuide()
       "Why IC25.1+ sometimes falls back to Vector Overlay:"
       "  On modern Linux (RHEL9 / Fedora), variable fonts (e.g. Cantarell-VF.otf)"
       "  lack a Fontconfig postscriptname and hijack Virtuoso's FcFontMatch()."
-      "  If ~/.cdsenv triggers a custom font load at startup before cn_note loads,"
+      "  If ~/.cdsenv triggers a custom font load at startup before CNote loads,"
       "  Virtuoso caches that poisoned Fontconfig for the rest of the session."
       ""
       "How to enable automatic IC25.1+ Native TrueType:"
       "  [Method 1 - Easiest / Zero-config (Recommended)]"
       "    Remove or comment out any stale 'graphic fontsOverride*' lines in"
-      "    ~/.cdsenv, then restart Virtuoso. cn_note automatically generates a"
+      "    ~/.cdsenv, then restart Virtuoso. CNote automatically generates a"
       "    private variable-font filter in /tmp, discovers full static CJK TTF"
       "    fonts, and activates Native TrueType with 1:1 zoom scaling."
       ""
@@ -3207,7 +3483,7 @@ procedure(cnV2NativeInstallGuide()
       ""
       "  [Method 3 - Launch with runtime Fontconfig reload]"
       "    Start Virtuoso with:  CDS_FORCE_LOAD_FONT_CONFIG=1 virtuoso"
-      "    Then load cn_note (or run cnV2NativeAutoInit() in CIW)."
+      "    Then load CNote (or run cnV2NativeAutoInit() in CIW)."
       ""
       "Font tips:"
       "  - Single-face static TTF works best (e.g. Sarasa-UI-SC-Regular / Bold)."
@@ -3271,6 +3547,10 @@ unless(boundp('cnV2ToolsDir)
 
 unless(boundp('cnV2CacheDir)
   cnV2CacheDir = nil
+)
+
+unless(boundp('cnV2RealpathCache) && tablep(cnV2RealpathCache)
+  cnV2RealpathCache = makeTable('cnV2RealpathCache nil)
 )
 
 procedure(cnV2GetToolsDir()
@@ -3382,8 +3662,116 @@ procedure(cnV2ParseMetaAlist(metaAlist)
 ;; 3. External Font Registry
 ;; ----------------------------------------------------------------------------
 
+procedure(cnV2RunReadlink(target)
+  prog((cmd cid chunks chunk done tries out line)
+    unless(stringp(target) && strlen(target) > 0 &&
+           isCallable('ipcBeginProcess) && isCallable('ipcWaitForProcess) &&
+           isCallable('ipcReadProcess) && isCallable('ipcKillProcess)
+      return(nil)
+    )
+    cmd = sprintf(nil "readlink -f '%s' 2>/dev/null" target)
+    cid = car(errset(ipcBeginProcess(cmd)))
+    unless(cid return(nil))
+    errset(ipcWaitForProcess(cid))
+    chunks = nil
+    done = nil
+    tries = 0
+    while(!done && tries < 5
+      chunk = car(errset(ipcReadProcess(cid 1)))
+      cond(
+        (stringp(chunk) && strlen(chunk) > 0 chunks = cons(chunk chunks))
+        (null(chunk) done = t)
+        (t when(!isCallable('ipcIsAliveProcess) || !car(errset(ipcIsAliveProcess(cid))) done = t))
+      )
+      tries = tries + 1
+    )
+    errset(ipcKillProcess(cid))
+    out = buildString(reverse(chunks) "")
+    when(stringp(out) && strlen(out) > 0
+      line = car(parseString(out "\r\n"))
+      when(stringp(line) && strlen(line) > 0
+        return(line)
+      )
+    )
+    return(nil)
+  )
+)
+
+procedure(cnV2ResolveSymlinkPath(path)
+  prog((cached slashPos dirPart basePart dirReal resolved)
+    unless(stringp(path) && strlen(path) > 0
+      return(path)
+    )
+    cached = cnV2RealpathCache[path]
+    when(stringp(cached)
+      return(cached)
+    )
+    unless(isFile(path) || isDir(path) || (isCallable('isLink) && car(errset(isLink(path))))
+      return(path)
+    )
+    ; If file itself is a symlink, resolve directly; otherwise cache parent dir realpath once!
+    if(isCallable('isLink) && car(errset(isLink(path))) then
+      resolved = cnV2RunReadlink(path)
+    else
+      slashPos = rindex(path "/")
+      if(slashPos && strlen(path) > strlen(slashPos) then
+        dirPart = substring(path 1 strlen(path) - strlen(slashPos))
+        basePart = substring(slashPos 2 strlen(slashPos) - 1)
+        dirReal = cnV2RealpathCache[dirPart]
+        unless(stringp(dirReal)
+          dirReal = or(cnV2RunReadlink(dirPart) dirPart)
+          cnV2RealpathCache[dirPart] = dirReal
+        )
+        resolved = strcat(dirReal "/" basePart)
+      else
+        resolved = or(cnV2RunReadlink(path) path)
+      )
+    )
+    unless(stringp(resolved) && strlen(resolved) > 0
+      resolved = path
+    )
+    cnV2RealpathCache[path] = resolved
+    return(resolved)
+  )
+)
+
+procedure(cnV2CanonicalFontPath(path)
+  let((p)
+    if(stringp(path) && strlen(path) > 0 then
+      p = if(isCallable('simplifyFilename) then car(errset(simplifyFilename(path))) else path)
+      unless(stringp(p) && strlen(p) > 0 p = path)
+      cnV2ResolveSymlinkPath(p)
+    else
+      ""
+    )
+  )
+)
+
+; Find an already-registered fontKey matching canonical (ttfPath, ttcIndex), or nil.
+procedure(cnV2FindRegisteredFontByPath(ttfPath @optional (ttcIndex 0))
+  prog((targetCanon idx k cfg cfgIdx)
+    unless(stringp(ttfPath) && strlen(ttfPath) > 0
+      return(nil)
+    )
+    targetCanon = cnV2CanonicalFontPath(ttfPath)
+    idx = if(fixp(ttcIndex) && ttcIndex >= 0 then ttcIndex else 0)
+    foreach(k cnV2FontOrder
+      cfg = cnV2Fonts[k]
+      when(dtpr(cfg) && stringp(cfg->ttfPath)
+        cfgIdx = if(fixp(cfg->ttcIndex) && cfg->ttcIndex >= 0 then cfg->ttcIndex else 0)
+        when(cfgIdx == idx && cnV2CanonicalFontPath(cfg->ttfPath) == targetCanon
+          return(k)
+        )
+      )
+    )
+    return(nil)
+  )
+)
+
+; Register an external font (deduplicating by canonical path + ttcIndex).
+; Returns the canonical fontKey string (existing key if deduplicated, or fontKey if new).
 procedure(cnV2RegisterFont(fontKey ttfPath @key (ttcIndex 0) (strokeCache nil) (solidCache nil) (psName nil))
-  prog((idx sCache fCache psStr entry kStroke kSolid)
+  prog((idx canonPath existingKey existingCfg sCache fCache psStr entry kStroke kSolid)
     unless(stringp(fontKey) && strlen(fontKey) > 0
       warn("cnV2RegisterFont: fontKey must be a non-empty string: %L\n" fontKey)
       return(nil)
@@ -3393,6 +3781,20 @@ procedure(cnV2RegisterFont(fontKey ttfPath @key (ttcIndex 0) (strokeCache nil) (
       return(nil)
     )
     idx = if(fixp(ttcIndex) && ttcIndex >= 0 then ttcIndex else 0)
+    canonPath = cnV2CanonicalFontPath(ttfPath)
+    psStr = if(stringp(psName) && strlen(psName) > 0 then psName else nil)
+
+    ; Deduplicate by canonical path + ttcIndex so picking an already-registered file
+    ; returns the existing fontKey (e.g. "chill-bitmap") instead of creating duplicates!
+    existingKey = cnV2FindRegisteredFontByPath(canonPath idx)
+    when(stringp(existingKey)
+      existingCfg = cnV2Fonts[existingKey]
+      when(dtpr(existingCfg) && stringp(psStr) && null(existingCfg->psName)
+        putprop(existingCfg psStr 'psName)
+      )
+      return(existingKey)
+    )
+
     sCache = if(stringp(strokeCache) && strlen(strokeCache) > 0 then
                strokeCache
              else
@@ -3403,11 +3805,10 @@ procedure(cnV2RegisterFont(fontKey ttfPath @key (ttcIndex 0) (strokeCache nil) (
              else
                sprintf(nil "%s/%s_solid.vdat" cnV2GetCacheDir() fontKey)
              )
-    psStr = if(stringp(psName) && strlen(psName) > 0 then psName else nil)
 
     entry = list(nil
       'fontKey fontKey
-      'ttfPath ttfPath
+      'ttfPath canonPath
       'ttcIndex idx
       'strokeCache sCache
       'solidCache fCache
@@ -3432,7 +3833,7 @@ procedure(cnV2RegisterFont(fontKey ttfPath @key (ttcIndex 0) (strokeCache nil) (
       errset(cnV2NativeOnFontRegistered(fontKey))
     )
 
-    return(entry)
+    return(fontKey)
   )
 )
 
@@ -3648,6 +4049,10 @@ procedure(cnV2ListFonts()
     )
     reverse(out)
   )
+)
+
+procedure(cnV2ListFontKeys()
+  cnV2ListFonts()
 )
 
 procedure(cnV2CountLoadedGlyphs(fontKey style)
@@ -4277,9 +4682,9 @@ procedure(cnV2TogglePreview(@optional (win nil))
       )
     )
     if(cnV2PreviewFallback then
-      printf("[cnfont_v2] Fallback Preview ON (showing stock no-SKILL fallback labels).\n")
+      printf("[CNote] Fallback Preview ON (showing stock no-SKILL fallback labels).\n")
     else
-      printf("[cnfont_v2] Fallback Preview OFF (showing Chinese external-font overlays).\n")
+      printf("[CNote] Fallback Preview OFF (showing Chinese external-font overlays).\n")
     )
     cnV2PreviewFallback
   )
@@ -5904,7 +6309,7 @@ procedure(cnV2Uninstall()
     when(isCallable('avsMarkSkillDisabled)
       car(errset(avsMarkSkillDisabled("cn_note")))
     )
-    printf("[cnfont_v2] Disabled overlays, hooks, and restored stock fallback label visibility.\n")
+    printf("[CNote] Disabled overlays, hooks, and restored stock fallback label visibility.\n")
     t
   )
 )
@@ -5914,7 +6319,7 @@ procedure(cnV2Uninstall()
 ;; ----------------------------------------------------------------------------
 
 ;;; ============================================================================
-;;; cnv2_ui.il - Schematic Editor "CN Note v2" pulldown menu, async native UTF-8
+;;; cnv2_ui.il - Schematic Editor "CNote" pulldown menu, async native UTF-8
 ;;;              Chinese GUI editor (GTK3 primary -> Tkinter fallback via
 ;;;              ipcBeginProcess), Virtuoso hiCreateAppForm fallback, and
 ;;;              click/selected Place / Edit / Move / Delete / Preview flows.
@@ -6221,6 +6626,90 @@ procedure(cnV2UiJsonFontLabels(fonts)
   )
 )
 
+procedure(cnV2UiJsonActiveSlots()
+  let((assigns parts slot fk)
+    parts = nil
+    assigns = if(isCallable('cnV2NativeGetSlotAssignments) then
+                car(errset(cnV2NativeGetSlotAssignments()))
+              else
+                nil
+              )
+    when(listp(assigns)
+      foreach(entry assigns
+        when(listp(entry) && stringp(car(entry))
+          slot = car(entry)
+          fk = cadr(entry)
+          when(stringp(fk) && strlen(fk) > 0
+            parts = cons(
+              strcat("[" cnV2UiJsonEscapeStr(slot) "," cnV2UiJsonEscapeStr(fk) "]")
+              parts
+            )
+          )
+        )
+      )
+    )
+    strcat("[" buildString(reverse(parts) ",") "]")
+  )
+)
+
+procedure(cnV2UiJsonFontMeta(fonts)
+  let((metaList parts fk path ttcIdx ps elig slot psJson slotJson cfg)
+    parts = nil
+    metaList = if(isCallable('cnV2NativeGetFontMetaList) then
+                 car(errset(cnV2NativeGetFontMetaList()))
+               else
+                 nil
+               )
+    if(listp(metaList) && dtpr(metaList) then
+      foreach(m metaList
+        when(listp(m) && stringp(nth(0 m))
+          fk = nth(0 m)
+          path = if(stringp(nth(1 m)) then nth(1 m) else "")
+          ttcIdx = if(fixp(nth(2 m)) then nth(2 m) else 0)
+          ps = nth(3 m)
+          elig = nth(4 m)
+          slot = nth(5 m)
+          psJson = if(stringp(ps) && strlen(ps) > 0 then cnV2UiJsonEscapeStr(ps) else "\"\"")
+          slotJson = if(stringp(slot) && strlen(slot) > 0 then cnV2UiJsonEscapeStr(slot) else "null")
+          parts = cons(
+            strcat(
+              "{\"key\":" cnV2UiJsonEscapeStr(fk)
+              ",\"path\":" cnV2UiJsonEscapeStr(path)
+              ",\"ttcIdx\":" sprintf(nil "%d" ttcIdx)
+              ",\"psName\":" psJson
+              ",\"eligible\":" if(elig then "true" else "false")
+              ",\"slot\":" slotJson
+              "}"
+            )
+            parts
+          )
+        )
+      )
+    else
+      foreach(fk fonts
+        when(stringp(fk) && strlen(fk) > 0
+          cfg = when(boundp('cnV2Fonts) && tablep(cnV2Fonts) cnV2Fonts[fk])
+          path = if(dtpr(cfg) && stringp(cfg->ttfPath) then cfg->ttfPath else "")
+          ttcIdx = if(dtpr(cfg) && fixp(cfg->ttcIndex) then cfg->ttcIndex else 0)
+          parts = cons(
+            strcat(
+              "{\"key\":" cnV2UiJsonEscapeStr(fk)
+              ",\"path\":" cnV2UiJsonEscapeStr(path)
+              ",\"ttcIdx\":" sprintf(nil "%d" ttcIdx)
+              ",\"psName\":\"\""
+              ",\"eligible\":false"
+              ",\"slot\":null"
+              "}"
+            )
+            parts
+          )
+        )
+      )
+    )
+    strcat("[" buildString(reverse(parts) ",") "]")
+  )
+)
+
 procedure(cnV2UiUtf8ToHex(str)
   let((s n i b parts)
     s = if(stringp(str) then str else "")
@@ -6276,6 +6765,10 @@ procedure(cnV2UiBuildInitJson(action props)
       ",\"lineSpacing\":" sprintf(nil "%g" ls)
       ",\"fallback\":" cnV2UiJsonEscapeStr(fb)
       ",\"status\":" cnV2UiJsonEscapeStr(status)
+      ",\"oaSlots\":" cnV2UiJsonStringArray(cnV2UiNativeSlotOrder())
+      ",\"slots\":" cnV2UiJsonActiveSlots()
+      ",\"fontMeta\":" cnV2UiJsonFontMeta(fonts)
+      ",\"nativeReady\":" if(isCallable('cnV2NativeIsReady) && car(errset(cnV2NativeIsReady())) then "true" else "false")
       "}"
     )
   )
@@ -6340,22 +6833,23 @@ procedure(cnV2GuiBackendQueue()
   )
 )
 
-procedure(cnV2GuiBuildCmd(backend scriptPath initHex)
-  prog((py extra)
+procedure(cnV2GuiBuildCmd(backend scriptPath initHex @optional (guiMode "v2"))
+  prog((py extra modeArg)
     extra = if(stringp(cnV2GuiExtraArgs) && strlen(cnV2GuiExtraArgs) > 0 then strcat(" " cnV2GuiExtraArgs) else "")
+    modeArg = if(stringp(guiMode) && strlen(guiMode) > 0 then guiMode else "v2")
     cond(
       (backend == "gtk"
         unless(isFile("/usr/bin/python3") return(nil))
         return(sprintf(nil
-          "env -u LD_LIBRARY_PATH LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 /usr/bin/python3 '%s' --mode v2 --backend gtk --init-hex %s%s"
-          scriptPath initHex extra))
+          "env -u LD_LIBRARY_PATH LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 /usr/bin/python3 '%s' --mode %s --backend gtk --init-hex %s%s"
+          scriptPath modeArg initHex extra))
       )
       (backend == "tk"
         py = cnV2GuiFindTkPython()
         unless(py return(nil))
         return(sprintf(nil
-          "env LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 '%s' '%s' --mode v2 --backend tk --init-hex %s%s"
-          py scriptPath initHex extra))
+          "env LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 '%s' '%s' --mode %s --backend tk --init-hex %s%s"
+          py scriptPath modeArg initHex extra))
       )
       (t
         return(nil)
@@ -6375,7 +6869,7 @@ procedure(cnV2GuiParseResult(buf)
     )
     hit = nil
     foreach(item parsed
-      when(listp(item) && dtpr(assoc('ok item))
+      when(listp(item) && (dtpr(assoc('ok item)) || dtpr(assoc('action item)))
         hit = item
       )
     )
@@ -6537,7 +7031,7 @@ procedure(cnV2GhostStop()
   )
 )
 
-procedure(cnV2GhostStart(win spec @optional (cmdName "Place CN Note v2"))
+procedure(cnV2GhostStart(win spec @optional (cmdName "Place CNote"))
   prog((w cv gdata lpp hs rawPt pt seq)
     cnV2GhostStop()
     when(boundp('cnV2GhostEnabled) && !cnV2GhostEnabled
@@ -6674,15 +7168,15 @@ procedure(cnV2UiStartPlaceEnterPoint()
     if(isCallable('enterPoint) then
       win = cnV2GhostResolveWindow(nil)
       when(cnV2UiPendingSpec
-        car(errset(cnV2GhostStart(win cnV2UiPendingSpec "Place CN Note v2")))
+        car(errset(cnV2GhostStart(win cnV2UiPendingSpec "Place CNote")))
       )
       enterPoint(
-        ?prompts list("Click location to place CN Note v2 (ESC to cancel):")
+        ?prompts list("Click location to place CNote (ESC to cancel):")
         ?doneProc "cnV2UiPlaceDoneProc"
-        ?cmdName "Place CN Note v2"
+        ?cmdName "Place CNote"
       )
     else
-      warn("[cnfont_v2] enterPoint unavailable.\n")
+      warn("[CNote] enterPoint unavailable.\n")
       nil
     )
   )
@@ -6691,7 +7185,7 @@ procedure(cnV2UiStartPlaceEnterPoint()
 procedure(cnV2GuiApplySpec(spec editTarget)
   prog((res)
     when(!spec || !stringp(spec->text) || strlen(spec->text) == 0
-      warn("[cnfont_v2] Text is empty; nothing created.\n")
+      warn("[CNote] Text is empty; nothing created.\n")
       return(nil)
     )
     cnV2UiLastSpec = spec
@@ -6708,9 +7202,9 @@ procedure(cnV2GuiApplySpec(spec editTarget)
         ?fallback spec->fallback
         ?allowIpc t)
       if(res then
-        printf("[cnfont_v2] Updated CN Note v2 successfully.\n")
+        printf("[CNote] Updated CNote successfully.\n")
       else
-        warn("[cnfont_v2] Failed to update CN Note v2.\n")
+        warn("[CNote] Failed to update CNote.\n")
       )
       return(res)
     else
@@ -6722,23 +7216,78 @@ procedure(cnV2GuiApplySpec(spec editTarget)
 )
 
 procedure(cnV2GuiHandleParsedResult(res editTarget)
-  prog((okFlag reg rawTxt txt font style color h just orient ls fb spec ttcIdx)
+  prog((action okFlag regList reg entry rKey rPath ttcIdx canonKey keyRemap
+        slotList remappedSlots slot fk
+        rawTxt txt font style color h just orient ls fb spec)
+    action = cnV2GuiAlistVal(res 'action nil)
     okFlag = cnV2GuiAlistVal(res 'ok nil)
-    unless(okFlag
+    unless(action == "apply_fonts_only" || okFlag
       return(nil)
     )
-    reg = cnV2GuiAlistVal(res 'registerFont nil)
-    when(listp(reg) && length(reg) >= 2 && stringp(car(reg)) && stringp(cadr(reg))
-      ttcIdx = if(length(reg) >= 3 && fixp(caddr(reg)) then caddr(reg) else 0)
-      when(isCallable('cnV2RegisterFont)
-        car(errset(cnV2RegisterFont(car(reg) cadr(reg) ?ttcIndex ttcIdx)))
+
+    keyRemap = makeTable('cnV2GuiKeyRemapTmp nil)
+
+    ;; Apply batch newly added fonts (registerFonts) + backward-compat single registerFont
+    regList = cnV2GuiAlistVal(res 'registerFonts nil)
+    when(listp(regList) && isCallable('cnV2RegisterFont)
+      foreach(entry regList
+        when(listp(entry) && length(entry) >= 2 && stringp(car(entry)) && stringp(cadr(entry))
+          rKey = car(entry)
+          rPath = cadr(entry)
+          ttcIdx = if(length(entry) >= 3 && fixp(caddr(entry)) then caddr(entry) else 0)
+          canonKey = car(errset(cnV2RegisterFont(rKey rPath ?ttcIndex ttcIdx)))
+          when(stringp(canonKey) && strlen(canonKey) > 0 && canonKey != rKey
+            keyRemap[rKey] = canonKey
+          )
+        )
       )
+    )
+    reg = cnV2GuiAlistVal(res 'registerFont nil)
+    when(listp(reg) && length(reg) >= 2 && stringp(car(reg)) && stringp(cadr(reg)) && isCallable('cnV2RegisterFont)
+      rKey = car(reg)
+      rPath = cadr(reg)
+      ttcIdx = if(length(reg) >= 3 && fixp(caddr(reg)) then caddr(reg) else 0)
+      canonKey = car(errset(cnV2RegisterFont(rKey rPath ?ttcIndex ttcIdx)))
+      when(stringp(canonKey) && strlen(canonKey) > 0 && canonKey != rKey
+        keyRemap[rKey] = canonKey
+      )
+    )
+
+    ;; Apply updated OA font slot mappings if emitted
+    slotList = cnV2GuiAlistVal(res 'slotAssignments nil)
+    when(listp(slotList) && dtpr(slotList) && isCallable('cnV2NativeAssignSlots)
+      remappedSlots = nil
+      foreach(entry slotList
+        when(dtpr(entry) && stringp(car(entry))
+          slot = car(entry)
+          fk = if(dtpr(cdr(entry)) then cadr(entry) else cdr(entry))
+          when(stringp(fk) && stringp(keyRemap[fk])
+            fk = keyRemap[fk]
+          )
+          remappedSlots = cons(list(slot fk) remappedSlots)
+        )
+      )
+      remappedSlots = reverse(remappedSlots)
+      when(dtpr(remappedSlots)
+        car(errset(cnV2NativeAssignSlots(remappedSlots)))
+        when(isCallable('avsSetMenuItemText)
+          errset(avsSetMenuItemText('cnV2AvsEngine cnV2UiRenderModeMenuText()))
+        )
+      )
+    )
+
+    when(action == "apply_fonts_only"
+      printf("[CNote] Applied font and Native TTF slot mapping updates.\n")
+      return(t)
     )
 
     rawTxt = cnV2GuiAlistVal(res 'text "")
     txt = cnV2AsciiEscapesToUtf8(if(stringp(rawTxt) then rawTxt else ""))
     font = cnV2GuiAlistVal(res 'font "sarasa-regular")
     unless(stringp(font) && strlen(font) > 0 font = "sarasa-regular")
+    when(stringp(keyRemap[font])
+      font = keyRemap[font]
+    )
     style = cnV2CoreNormalizeStyle(cnV2GuiAlistVal(res 'style "stroke"))
     color = cnV2CoreNormalizeColor(cnV2GuiAlistVal(res 'color "white"))
     h = cnV2GuiAlistVal(res 'height 0.1)
@@ -6785,8 +7334,16 @@ procedure(cnV2GuiIpcErrCB(cid data)
   )
 )
 
+procedure(cnV2GuiOpenNativeFallback(guiMode editTarget)
+  if(guiMode == "slots" then
+    cnV2OpenSlotManagerNative()
+  else
+    cnV2OpenNativeForm(editTarget)
+  )
+)
+
 procedure(cnV2GuiIpcExitCB(cid exitStatus)
-  prog((ctx parsed rem nextBackend)
+  prog((ctx parsed rem nextBackend guiMode)
     when(cnV2GuiIpcCid == cid
       cnV2GuiIpcCid = nil
     )
@@ -6794,10 +7351,16 @@ procedure(cnV2GuiIpcExitCB(cid exitStatus)
       return(nil)
     )
     remove(cid cnV2GuiIpcCtx)
+    guiMode = if(stringp(ctx->guiMode) then ctx->guiMode else "v2")
 
     parsed = if(exitStatus == 0 then cnV2GuiParseResult(ctx->buf) else nil)
     when(parsed
       cnV2GuiHandleParsedResult(parsed ctx->editTarget)
+      return(t)
+    )
+
+    ;; Clean exit 0 with empty stdout in --mode slots = user clicked Cancel
+    when(exitStatus == 0 && guiMode == "slots"
       return(t)
     )
 
@@ -6806,31 +7369,32 @@ procedure(cnV2GuiIpcExitCB(cid exitStatus)
     if(listp(rem) && car(rem) then
       nextBackend = car(rem)
       if(nextBackend == "native" then
-        warn("[cnfont_v2] External UTF-8 GUI unavailable (exit=%L); falling back to native Virtuoso form.\n" exitStatus)
-        cnV2OpenNativeForm(ctx->editTarget)
+        warn("[CNote] External UTF-8 GUI unavailable (exit=%L); falling back to native Virtuoso form.\n" exitStatus)
+        cnV2GuiOpenNativeFallback(guiMode ctx->editTarget)
       else
-        cnV2GuiLaunchFromQueue(rem ctx->initHex ctx->editTarget)
+        cnV2GuiLaunchFromQueue(rem ctx->initHex ctx->editTarget guiMode)
       )
     else
-      warn("[cnfont_v2] External UTF-8 GUI failed (exit=%L); falling back to native Virtuoso form.\n" exitStatus)
-      cnV2OpenNativeForm(ctx->editTarget)
+      warn("[CNote] External UTF-8 GUI failed (exit=%L); falling back to native Virtuoso form.\n" exitStatus)
+      cnV2GuiOpenNativeFallback(guiMode ctx->editTarget)
     )
     return(nil)
   )
 )
 
-procedure(cnV2GuiLaunchFromQueue(queue initHex editTarget)
-  prog((scriptPath cur backend rest cmd cid)
+procedure(cnV2GuiLaunchFromQueue(queue initHex editTarget @optional (guiMode "v2"))
+  prog((scriptPath cur backend rest cmd cid modeArg)
+    modeArg = if(stringp(guiMode) && strlen(guiMode) > 0 then guiMode else "v2")
     scriptPath = cnV2GuiScriptPath()
     cur = queue
     while(cur
       backend = car(cur)
       rest = cdr(cur)
       if(backend == "native" then
-        return(cnV2OpenNativeForm(editTarget))
+        return(cnV2GuiOpenNativeFallback(modeArg editTarget))
       )
       cmd = if(isFile(scriptPath) && isCallable('ipcBeginProcess) then
-        cnV2GuiBuildCmd(backend scriptPath initHex)
+        cnV2GuiBuildCmd(backend scriptPath initHex modeArg)
       else
         nil
       )
@@ -6844,6 +7408,7 @@ procedure(cnV2GuiLaunchFromQueue(queue initHex editTarget)
             'editTarget editTarget
             'initHex initHex
             'backend backend
+            'guiMode modeArg
             'remaining rest
           )
           return(cid)
@@ -6851,7 +7416,7 @@ procedure(cnV2GuiLaunchFromQueue(queue initHex editTarget)
       )
       cur = rest
     )
-    return(cnV2OpenNativeForm(editTarget))
+    return(cnV2GuiOpenNativeFallback(modeArg editTarget))
   )
 )
 
@@ -6939,10 +7504,10 @@ procedure(cnV2UiPlaceDoneProc(win done pts)
       )
       cond(
         (null(cv)
-          warn("[cnfont_v2] No active editable schematic cellView.\n")
+          warn("[CNote] No active editable schematic cellView.\n")
         )
         (cv~>mode == "r"
-          warn("[cnfont_v2] Current cellView is read-only.\n")
+          warn("[CNote] Current cellView is read-only.\n")
         )
         (t
           lbl = cnV2CreateNote(cv pt spec->text
@@ -6956,14 +7521,14 @@ procedure(cnV2UiPlaceDoneProc(win done pts)
             ?fallback spec->fallback
             ?allowIpc t)
           if(lbl then
-            printf("[cnfont_v2] Placed note (%s/%s) at %L.\n" spec->font spec->style pt)
+            printf("[CNote] Placed note (%s/%s) at %L.\n" spec->font spec->style pt)
           else
-            warn("[cnfont_v2] Failed to create CN Note v2.\n")
+            warn("[CNote] Failed to create CNote.\n")
           )
         )
       )
     else
-      printf("[cnfont_v2] Placement cancelled.\n")
+      printf("[CNote] Placement cancelled.\n")
     )
     t
   )
@@ -6978,7 +7543,7 @@ procedure(cnV2UiEditPickDoneProc(win done pts)
       if(hit then
         cnV2OpenForm(hit)
       else
-        cnV2UiInfoBox("Edit CN Note v2" "No CN Note v2 found at clicked location.")
+        cnV2UiInfoBox("Edit CNote" "No CNote found at clicked location.")
       )
     )
     t
@@ -6993,9 +7558,9 @@ procedure(cnV2UiMoveTargetDoneProc(win done pts)
     when(done && listp(pts) && car(pts) && cnV2IsV2Note(lbl)
       pt = car(pts)
       if(cnV2MoveNote(lbl pt) then
-        printf("[cnfont_v2] Moved CN Note v2 to %L.\n" pt)
+        printf("[CNote] Moved CNote to %L.\n" pt)
       else
-        warn("[cnfont_v2] Failed to move CN Note v2.\n")
+        warn("[CNote] Failed to move CNote.\n")
       )
     )
     t
@@ -7014,17 +7579,17 @@ procedure(cnV2UiMovePickDoneProc(win done pts)
           let((mprops)
             mprops = cnV2ReadNoteProps(hit)
             when(mprops
-              car(errset(cnV2GhostStart(win mprops "Move CN Note v2 Target")))
+              car(errset(cnV2GhostStart(win mprops "Move CNote Target")))
             )
           )
           enterPoint(
-            ?prompts list("Click new anchor point for CN Note v2 (ESC to cancel):")
+            ?prompts list("Click new anchor point for CNote (ESC to cancel):")
             ?doneProc "cnV2UiMoveTargetDoneProc"
-            ?cmdName "Move CN Note v2 Target"
+            ?cmdName "Move CNote Target"
           )
         )
       else
-        cnV2UiInfoBox("Move CN Note v2" "No CN Note v2 found at clicked location.")
+        cnV2UiInfoBox("Move CNote" "No CNote found at clicked location.")
       )
     )
     t
@@ -7039,13 +7604,13 @@ procedure(cnV2UiDeletePickDoneProc(win done pts)
       hit = cnV2HitTest(cv pt)
       if(hit then
         if(cv && cv~>mode == "r" then
-          cnV2UiInfoBox("Delete CN Note v2" "Current cellView is read-only.")
+          cnV2UiInfoBox("Delete CNote" "Current cellView is read-only.")
         else
           cnV2DeleteNote(hit)
-          printf("[cnfont_v2] Deleted CN Note v2.\n")
+          printf("[CNote] Deleted CNote.\n")
         )
       else
-        cnV2UiInfoBox("Delete CN Note v2" "No CN Note v2 found at clicked location.")
+        cnV2UiInfoBox("Delete CNote" "No CNote found at clicked location.")
       )
     )
     t
@@ -7159,7 +7724,7 @@ procedure(cnV2UiEnsureForm()
       )
       cnV2Form = hiCreateAppForm(
         ?name 'cnV2Form
-        ?formTitle "CN Note v2 (Native Virtuoso Form)"
+        ?formTitle "CNote (Native Virtuoso Form)"
         ?callback list("cnV2UiFormCB(hiGetCurrentForm())" "cnV2UiCancelCB(hiGetCurrentForm())")
         ?buttonLayout 'OKCancel
         ?dontBlock t
@@ -7188,7 +7753,7 @@ procedure(cnV2UiEnsureForm()
 procedure(cnV2OpenNativeForm(@optional editLbl)
   prog((f props preset fonts curFont)
     unless(cnV2UiAvailable()
-      warn("[cnfont_v2] GUI is unavailable (-nograph); use cnV2CreateNote() / cnV2EditNote().\n")
+      warn("[CNote] GUI is unavailable (-nograph); use cnV2CreateNote() / cnV2EditNote().\n")
       return(nil)
     )
     f = cnV2UiEnsureForm()
@@ -7202,11 +7767,11 @@ procedure(cnV2OpenNativeForm(@optional editLbl)
       editLbl = cnV2ResolveNoteLabel(editLbl)
       props = cnV2ReadNoteProps(editLbl)
       unless(props
-        cnV2UiInfoBox("CN Note v2" "Selected object is not a CN Note v2 note.")
+        cnV2UiInfoBox("CNote" "Selected object is not a CNote.")
         return(nil)
       )
       cnV2UiEditLbl = editLbl
-      hiSetFormName(f "Edit CN Note v2 (Native Form)")
+      hiSetFormName(f "Edit CNote (Native Form)")
       f->cnV2TextField->value = cnV2Utf8ToAsciiEscapes(props->text)
       curFont = props->font
       unless(member(curFont fonts)
@@ -7225,7 +7790,7 @@ procedure(cnV2OpenNativeForm(@optional editLbl)
       f->cnV2FallbackField->value = cnV2Utf8ToAsciiEscapes(props->fallback)
     else
       cnV2UiEditLbl = nil
-      hiSetFormName(f "Place CN Note v2 (Native Form)")
+      hiSetFormName(f "Place CNote (Native Form)")
       when(stringp(f->cnV2TextField->value)
         f->cnV2TextField->value = cnV2Utf8ToAsciiEscapes(f->cnV2TextField->value)
       )
@@ -7242,7 +7807,7 @@ procedure(cnV2OpenNativeForm(@optional editLbl)
 procedure(cnV2OpenForm(@optional editLbl)
   prog((props action initJson initHex queue)
     unless(cnV2UiAvailable()
-      warn("[cnfont_v2] GUI is unavailable (-nograph); use cnV2CreateNote() / cnV2EditNote().\n")
+      warn("[CNote] GUI is unavailable (-nograph); use cnV2CreateNote() / cnV2EditNote().\n")
       return(nil)
     )
     props = nil
@@ -7250,7 +7815,7 @@ procedure(cnV2OpenForm(@optional editLbl)
       editLbl = cnV2ResolveNoteLabel(editLbl)
       props = cnV2ReadNoteProps(editLbl)
       unless(props
-        cnV2UiInfoBox("CN Note v2" "Selected object is not a CN Note v2 note.")
+        cnV2UiInfoBox("CNote" "Selected object is not a CNote.")
         return(nil)
       )
     )
@@ -7262,7 +7827,7 @@ procedure(cnV2OpenForm(@optional editLbl)
 
     ;; Prevent duplicate concurrent external GUI dialogs
     when(cnV2GuiIpcCid && isCallable('ipcIsAliveProcess) && car(errset(ipcIsAliveProcess(cnV2GuiIpcCid)))
-      warn("[cnfont_v2] CN Note v2 UTF-8 GUI dialog is already open.\n")
+      warn("[CNote] CNote UTF-8 GUI dialog is already open.\n")
       return(nil)
     )
 
@@ -7308,12 +7873,12 @@ procedure(cnV2EditInteractive()
     else
       if(isCallable('enterPoint) then
         enterPoint(
-          ?prompts list("Click a CN Note v2 to edit (ESC to cancel):")
+          ?prompts list("Click a CNote to edit (ESC to cancel):")
           ?doneProc "cnV2UiEditPickDoneProc"
-          ?cmdName "Edit CN Note v2"
+          ?cmdName "Edit CNote"
         )
       else
-        cnV2UiInfoBox("Edit CN Note v2" "Select a CN Note v2 or use cnV2EditNote(lbl ...).")
+        cnV2UiInfoBox("Edit CNote" "Select a CNote or use cnV2EditNote(lbl ...).")
       )
     )
   )
@@ -7328,21 +7893,21 @@ procedure(cnV2MoveInteractive()
         let((mprops)
           mprops = cnV2ReadNoteProps(hit)
           when(mprops
-            car(errset(cnV2GhostStart(nil mprops "Move CN Note v2 Target")))
+            car(errset(cnV2GhostStart(nil mprops "Move CNote Target")))
           )
         )
         enterPoint(
-          ?prompts list("Click new anchor point for selected CN Note v2 (ESC to cancel):")
+          ?prompts list("Click new anchor point for selected CNote (ESC to cancel):")
           ?doneProc "cnV2UiMoveTargetDoneProc"
-          ?cmdName "Move CN Note v2 Target"
+          ?cmdName "Move CNote Target"
         )
       )
     else
       when(isCallable('enterPoint)
         enterPoint(
-          ?prompts list("Click a CN Note v2 to move (ESC to cancel):")
+          ?prompts list("Click a CNote to move (ESC to cancel):")
           ?doneProc "cnV2UiMovePickDoneProc"
-          ?cmdName "Move CN Note v2"
+          ?cmdName "Move CNote"
         )
       )
     )
@@ -7370,14 +7935,14 @@ procedure(cnV2DeleteInteractive()
           cnt = cnt + 1
         )
       )
-      printf("[cnfont_v2] Deleted %d selected CN Note v2 object(s).\n" cnt)
+      printf("[CNote] Deleted %d selected CNote object(s).\n" cnt)
       cnt
     else
       when(isCallable('enterPoint)
         enterPoint(
-          ?prompts list("Click a CN Note v2 to delete (ESC to cancel):")
+          ?prompts list("Click a CNote to delete (ESC to cancel):")
           ?doneProc "cnV2UiDeletePickDoneProc"
-          ?cmdName "Delete CN Note v2"
+          ?cmdName "Delete CNote"
         )
       )
       0
@@ -7393,10 +7958,10 @@ procedure(cnV2TogglePreviewAction()
         errset(avsSetMenuItemText('cnV2AvsPreview
           sprintf(nil "Toggle Fallback Preview (No-SKILL View) [%s]" if(st then "ON" else "OFF"))))
       )
-      printf("[cnfont_v2] Fallback Preview is now %s.\n" if(st then "ON (No-SKILL view)" else "OFF (External TTF view)"))
+      printf("[CNote] Fallback Preview is now %s.\n" if(st then "ON (No-SKILL view)" else "OFF (External TTF view)"))
       st
     else
-      warn("[cnfont_v2] cnV2TogglePreview not loaded.\n")
+      warn("[CNote] cnV2TogglePreview not loaded.\n")
       nil
     )
   )
@@ -7407,7 +7972,7 @@ procedure(cnV2RefreshActiveWindow()
     w = when(isCallable('hiGetCurrentWindow) car(errset(hiGetCurrentWindow())))
     if(w && isCallable('cnV2IsSchematicWindow) && cnV2IsSchematicWindow(w) && isCallable('cnV2SyncWindow) then
       synced = cnV2SyncWindow(w t t)
-      printf("[cnfont_v2] Refreshed active schematic window overlays.\n")
+      printf("[CNote] Refreshed active schematic window overlays.\n")
       synced
     else
       cnV2RefreshAllAction()
@@ -7418,7 +7983,7 @@ procedure(cnV2RefreshActiveWindow()
 procedure(cnV2RefreshAllAction()
   let((cnt)
     cnt = if(isCallable('cnV2AttachToOpenWindows) then cnV2AttachToOpenWindows() else 0)
-    printf("[cnfont_v2] Refreshed %d open schematic window(s).\n" cnt)
+    printf("[CNote] Refreshed %d open schematic window(s).\n" cnt)
     cnt
   )
 )
@@ -7481,7 +8046,7 @@ procedure(cnV2ShowStatus()
     st = cnV2Status(t)
     slotTbl = cnV2UiFormatSlotTable()
     fullMsg = if(stringp(slotTbl) && strlen(slotTbl) > 0 then strcat(st "\n" slotTbl) else st)
-    cnV2UiInfoBox("CNFont v2 Status / External Fonts" fullMsg)
+    cnV2UiInfoBox("CNote Status / External Fonts" fullMsg)
   )
 )
 
@@ -7577,11 +8142,11 @@ procedure(cnV2SlotMgrApplyCB(form)
       when(isCallable('avsSetMenuItemText)
         errset(avsSetMenuItemText('cnV2AvsEngine cnV2UiRenderModeMenuText()))
       )
-      printf("[cnfont_v2] Updated Native TTF 8-slot fontsOverrideMapping: %s\n"
+      printf("[CNote] Updated Native TTF 8-slot fontsOverrideMapping: %s\n"
         cnV2UiActiveOverrideMappingStr())
       return(res)
     else
-      warn("[cnfont_v2] cnV2NativeAssignSlots is unavailable.\n")
+      warn("[CNote] cnV2NativeAssignSlots is unavailable.\n")
       return(nil)
     )
   )
@@ -7644,7 +8209,7 @@ procedure(cnV2SlotMgrEnsureForm()
 
       cnV2SlotMgrForm = hiCreateAppForm(
         ?name 'cnV2SlotMgrForm
-        ?formTitle "CN Note - Manage Native TTF Slots (8)"
+        ?formTitle "CNote - Native TTF Slots (8)"
         ?callback list("cnV2SlotMgrApplyCB(hiGetCurrentForm())" "cnV2SlotMgrCancelCB(hiGetCurrentForm())")
         ?buttonLayout 'OKCancelApply
         ?dontBlock t
@@ -7656,15 +8221,15 @@ procedure(cnV2SlotMgrEnsureForm()
   )
 )
 
-procedure(cnV2OpenSlotManager()
+procedure(cnV2OpenSlotManagerNative()
   prog((f)
     unless(cnV2UiAvailable()
-      warn("[cnfont_v2] GUI is unavailable (-nograph); use cnV2NativeAssignSlots().\n")
+      warn("[CNote] GUI is unavailable (-nograph); use cnV2NativeAssignSlots().\n")
       return(nil)
     )
     unless(isCallable('cnV2VersionAtLeast) && car(errset(cnV2VersionAtLeast(25 1)))
       cnV2UiInfoBox(
-        "CN Note - Native TTF Slots (8)"
+        "CNote - Native TTF Slots (8)"
         "IC25.1+ Native TrueType 8-slot fontsOverrideMapping requires Virtuoso IC25.1 or newer.\nOn Pre-IC25.1, all registered fonts render automatically via External TTF Vector Overlays."
         'cnV2SlotMgrInfoBox
       )
@@ -7681,8 +8246,33 @@ procedure(cnV2OpenSlotManager()
   )
 )
 
+procedure(cnV2OpenSlotManager()
+  prog((initJson initHex queue)
+    unless(cnV2UiAvailable()
+      warn("[CNote] GUI is unavailable (-nograph); use cnV2NativeAssignSlots().\n")
+      return(nil)
+    )
+    when(cnV2UseNativeForm || (stringp(cnV2GuiBackend) && lowerCase(cnV2GuiBackend) == "native")
+      return(cnV2OpenSlotManagerNative())
+    )
+    when(cnV2GuiIpcCid && isCallable('ipcIsAliveProcess) && car(errset(ipcIsAliveProcess(cnV2GuiIpcCid)))
+      warn("[CNote] CNote UTF-8 GUI dialog is already open.\n")
+      return(nil)
+    )
+    when(isCallable('cnV2VersionAtLeast) && car(errset(cnV2VersionAtLeast(25 1))) &&
+         isCallable('cnV2NativeAutoInit) &&
+         (!isCallable('cnV2NativeIsReady) || !car(errset(cnV2NativeIsReady())))
+      car(errset(cnV2NativeAutoInit()))
+    )
+    initJson = cnV2UiBuildInitJson("slots" nil)
+    initHex = cnV2UiUtf8ToHex(initJson)
+    queue = cnV2GuiBackendQueue()
+    return(cnV2GuiLaunchFromQueue(queue initHex nil "slots"))
+  )
+)
+
 ;; ----------------------------------------------------------------------------
-;; Schematic Editor "CN Note v2" Pulldown Menu
+;; Schematic Editor "CNote" Pulldown Menu
 ;; ----------------------------------------------------------------------------
 
 procedure(cnV2BuildSchMenu()
@@ -7695,22 +8285,22 @@ procedure(cnV2BuildSchMenu()
     )
     itPlace = hiCreateMenuItem(
       ?name 'cnV2MenuPlace
-      ?itemText "Place CN Note..."
+      ?itemText "Place CNote..."
       ?callback "cnV2PlaceInteractive()"
     )
     itEdit = hiCreateMenuItem(
       ?name 'cnV2MenuEdit
-      ?itemText "Edit CN Note (Click / Selected)..."
+      ?itemText "Edit CNote (Click / Selected)..."
       ?callback "cnV2EditInteractive()"
     )
     itMove = hiCreateMenuItem(
       ?name 'cnV2MenuMove
-      ?itemText "Move CN Note (Click)..."
+      ?itemText "Move CNote (Click)..."
       ?callback "cnV2MoveInteractive()"
     )
     itDel = hiCreateMenuItem(
       ?name 'cnV2MenuDelete
-      ?itemText "Delete CN Note (Click / Selected)"
+      ?itemText "Delete CNote (Click / Selected)"
       ?callback "cnV2DeleteInteractive()"
     )
     itPrev = hiCreateMenuItem(
@@ -7735,7 +8325,7 @@ procedure(cnV2BuildSchMenu()
     )
     cnV2PulldownMenu = hiCreatePulldownMenu(
       'cnV2PulldownMenu
-      "CN Note v2"
+      "CNote"
       list(itPlace itEdit itMove itDel itPrev itRef itNat itStat)
     )
     return(cnV2PulldownMenu)
@@ -7853,7 +8443,7 @@ procedure(cnV2InjectButtonIntoForm(formSym)
     )
     btn = hiCreateButton(
       ?name 'cnV2NoteJumpBtn
-      ?buttonText "CN Note v2 (Chinese)..."
+      ?buttonText "CNote (Chinese / Unicode)..."
       ?callback "cnV2JumpFromNativeNoteForm()"
     )
     if(f->_layoutType == 'hiLayoutForm && isCallable('hiInsertItemToLayout) then
@@ -7883,11 +8473,11 @@ procedure(cnV2ToggleNoteButton()
   if(cnV2NoteButtonEnabled then
     cnV2EnsureNoteFormButtons()
     cnV2InstallNoteBindKeys()
-    printf("[cnfont_v2] Native N / Shift+N jump button is now ON.\n")
+    printf("[CNote] Native N / Shift+N jump button is now ON.\n")
   else
     cnV2RemoveNoteFormButtons()
     cnV2RestoreNoteBindKeys()
-    printf("[cnfont_v2] Native N / Shift+N jump button is now OFF.\n")
+    printf("[CNote] Native N / Shift+N jump button is now OFF.\n")
   )
   when(isCallable('avsSetMenuItemText)
     errset(avsSetMenuItemText('cnV2AvsToggleBtn
@@ -8108,10 +8698,10 @@ procedure(cnV2ToggleQHook()
   cnV2QHookEnabled = !cnV2QHookEnabled
   if(cnV2QHookEnabled then
     cnV2InstallQHook()
-    printf("[cnfont_v2] Native 'q' edit interception is now ON.\n")
+    printf("[CNote] Native 'q' edit interception is now ON.\n")
   else
     cnV2UninstallQHook()
-    printf("[cnfont_v2] Native 'q' edit interception is now OFF.\n")
+    printf("[CNote] Native 'q' edit interception is now OFF.\n")
   )
   when(isCallable('avsSetMenuItemText)
     errset(avsSetMenuItemText('cnV2AvsToggleQ
@@ -8151,7 +8741,7 @@ procedure(cnV2CycleRenderEngine()
     when(isCallable('avsSetMenuItemText)
       errset(avsSetMenuItemText('cnV2AvsEngine lbl))
     )
-    printf("[cnfont_v2] %s (effective: %s).\n"
+    printf("[CNote] %s (effective: %s).\n"
       lbl
       if(eff == 'native then "IC25.1+ Native TrueType" else "Pre-IC25.1 External TTF Vector Overlay"))
     nxt
@@ -8167,33 +8757,33 @@ procedure(cnV2ShowNativeSetupGuide()
     )
     unless(stringp(guide) && strlen(guide) > 0
       guide = buildString(list(
-        "CN Note - IC25.1+ Native TrueType Setup Guide"
+        "CNote - IC25.1+ Native TrueType Setup Guide"
         ""
-        "On Virtuoso IC25.1+, CN Note automatically detects Native TrueType"
+        "On Virtuoso IC25.1+, CNote automatically detects Native TrueType"
         "support (graphic fontsOverrideEnable / fontsOverrideMapping) and"
         "applies a temporary variable-font filter when the session is clean."
         ""
-        "If Virtuoso started with a variable CJK font active, CN Note safely"
+        "If Virtuoso started with a variable CJK font active, CNote safely"
         "falls back to Pre-IC25.1 External TTF Vector Overlay mode."
         "Install a static CJK font (such as Sarasa UI SC Regular / Bold) and"
         "restart Virtuoso with FONTCONFIG_FILE pointing to a reject-VF config"
         "to enable zero-overlay IC25.1+ Native TrueType labels automatically."
       ) "\n")
     )
-    cnV2UiInfoBox("CN Note - Native TTF Setup Guide (IC25.1+)" guide 'cnV2NativeGuideBox)
+    cnV2UiInfoBox("CNote - Native TTF Setup Guide (IC25.1+)" guide 'cnV2NativeGuideBox)
   )
 )
 
 procedure(cnV2HelpText()
   buildString(list(
-    "CN Note - Automatic Compatibility Layer for Chinese Schematic Notes"
+    "CNote - Automatic Compatibility Layer for Chinese Schematic Notes"
     ""
     "Universal Portable Storage + Automatic Version Adaptation:"
     "  - Every note is stored in one portable OA format (invisible 2D hitbox +"
     "    fitted ASCII fallback notice, zero border when unselected, crisp native"
     "    selection highlight when clicked, schCheck -> 0 errors, 0 warnings)."
     "  - On IC25.1+ (when ready): renders multi-font anti-aliased Native TrueType"
-    "    across up to 8 configurable OA font slots (Manage Native TTF Slots),"
+    "    across up to 8 configurable OA font slots (Manage Fonts / TTF Slots),"
     "    auto-falling back per-note to Vector Overlay for custom mid-session TTFs."
     "  - Live borderless yellow cursor-following placement preview during click."
     "  - On IC6.1 / IC23.1 (or fallback): automatically renders the exact same"
@@ -8203,7 +8793,7 @@ procedure(cnV2HelpText()
     "  - Without SKILL loaded: shows clean ASCII fallback notices."
     ""
     "Daily Native Cadence Workflow:"
-    "  Place  : Press Shift+N, N, or Shift+L, then click 'CN Note v2 (Chinese)...'"
+    "  Place  : Press Shift+N, N, or Shift+L, then click 'CNote (Chinese / Unicode)...'"
     "           inside the native Virtuoso Note form (or run cnV2PlaceInteractive())."
     "  Edit   : Click or box-select a note (tight bbox), then press 'q'."
     "  Move   : Press 'm' (stretch/move) or 'Shift+M' (move) on the selected note."
@@ -8231,7 +8821,7 @@ procedure(cnV2BuildLoaderItems()
       list('submenu 'cnV2SettingsSub "Settings"
         list(
           list('cnV2AvsEngine    engLbl "cnV2CycleRenderEngine()")
-          list('cnV2AvsSlots     "Manage Native TTF Slots (8)..." "cnV2OpenSlotManager()")
+          list('cnV2AvsSlots     "Manage Fonts / TTF Slots..." "cnV2OpenSlotManager()")
           list('cnV2AvsToggleBtn btnLbl "cnV2ToggleNoteButton()")
           list('cnV2AvsToggleQ   qLbl   "cnV2ToggleQHook()")
           list('cnV2AvsNativeFrm "Native Virtuoso Form (Fallback)..." "cnV2OpenNativeForm(nil)")
@@ -8249,7 +8839,7 @@ procedure(cnV2RegisterWithLoader()
   when(boundp('avsUnifiedMenuActive) && avsUnifiedMenuActive && isCallable('avsRegisterSkill)
     avsRegisterSkill(list(nil
       'id          'cn_note
-      'label       "CN Note"
+      'label       "CNote"
       'version     "2.2"
       'description "Unified IC25.1+ Native TrueType / Pre-IC25.1 External TTF Chinese notes"
       'itemsFn     'cnV2BuildLoaderItems
@@ -8267,121 +8857,209 @@ procedure(cnV2RegisterWithLoader()
 ;; ============================================================================
 
 procedure(cnV2BundleHash()
-  "c6923ab0347e"
+  "d8bdb061469d"
 )
 
-;; Embedded cn_gui.py (zlib9+b64; raw=50047B, z=12996B, b64=17328B, chunks=109, sha256=27ced99fdeddd011e06951f6f03f7acae03172b8c97bb6e7846f3e176268d86c)
+;; Embedded cn_gui.py (zlib9+b64; raw=103675B, z=23545B, b64=31396B, chunks=197, sha256=685e940059eac057f6c60b1b9d2de0f0ba014ffb5e6d2589701f9cc0d3f66f3f)
 procedure(cnV2GuiPayloadChunks()
   '(
-    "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"
+    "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"
+    "iOc6/F54RzAeAogu4sznykaw9P8DWJURZQ=="
   )
 )
 
@@ -8678,8 +9356,8 @@ let((thisFile fullPath slashPos dirCandidate defaultDir ver fcnt)
 
   ver = if(isCallable('cnV2GetVersionString) then cnV2GetVersionString() else "unknown")
   fcnt = if(isCallable('cnV2ListFonts) then length(car(errset(cnV2ListFonts()))) else 0)
-  printf("[cnfont_v2] Loaded CN Note single-file bundle (%s -> %s, %d overlay font(s))\n"
+  printf("[CNote] Loaded CNote single-file bundle (%s -> %s, %d font(s))\n"
     ver (if isCallable('cnV2CompatModeLabel) then cnV2CompatModeLabel() else "Pre-IC25.1 Vector Overlay") fcnt)
-  printf("[cnfont_v2] Place via Shift+N/N ('CN Note v2' button), select + 'q' to edit, or cnV2Status().\n")
+  printf("[CNote] Place via Shift+N/N ('CNote (Chinese / Unicode)...' button), select + 'q' to edit, or cnV2Status().\n")
   t
 )

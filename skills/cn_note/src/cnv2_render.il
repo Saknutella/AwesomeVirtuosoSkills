@@ -167,9 +167,9 @@ procedure(cnV2TogglePreview(@optional (win nil))
       )
     )
     if(cnV2PreviewFallback then
-      printf("[cnfont_v2] Fallback Preview ON (showing stock no-SKILL fallback labels).\n")
+      printf("[CNote] Fallback Preview ON (showing stock no-SKILL fallback labels).\n")
     else
-      printf("[cnfont_v2] Fallback Preview OFF (showing Chinese external-font overlays).\n")
+      printf("[CNote] Fallback Preview OFF (showing Chinese external-font overlays).\n")
     )
     cnV2PreviewFallback
   )

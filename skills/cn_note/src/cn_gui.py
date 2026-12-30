@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """
-cn_gui.py — Standalone Native UTF-8 Chinese GUI Editor for CNFont (v1 & v2)
+cn_gui.py — Standalone Native UTF-8 Chinese GUI Editor for CNote (v1, v2 & slots)
 
-Provides a clean, native UTF-8 Chinese input/edit dialog launched asynchronously
-from Cadence Virtuoso via ipcBeginProcess (bypassing Virtuoso's LANG=C hiForm
-limitation where typed/pasted Chinese is corrupted to '????').
+Provides a clean, native UTF-8 Chinese input/edit dialog and unified Font / TTF
+Slot Mapping dialog launched asynchronously from Cadence Virtuoso via
+ipcBeginProcess (bypassing Virtuoso's LANG=C hiForm limitation where typed/pasted
+Chinese is corrupted to '????').
 
 Backends:
   - gtk (primary): GTK3 via PyGObject (gi 3.0 + Pango) with native IBus/Fcitx
@@ -15,25 +16,42 @@ Backends:
     Launch under: env LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 <cadence_python3>
 
 Input:
-  --mode v1|v2 --backend auto|gtk|tk --init-hex <hex_of_utf8_json>
+  --mode v1|v2|slots --backend auto|gtk|tk --init-hex <hex_of_utf8_json>
 
-Output (stdout = ONE single-line pure-ASCII SKILL S-expression):
-  Cancel: ((ok nil))
-  OK (v2): ((ok t) (text "...") (font "...") (style "...") (color "...")
-            (height <float>) (justify "...") (orient "...") (lineSpacing <float>)
-            (fallback "...") (registerFont nil|("<key>" "<path>" <ttcIdx>)))
-  OK (v1): ((ok t) (text "...") (renderMode "...") (height <float>)
-            (justify "...") (orient "...") (fontStyle "...") (lpp "...")
-            (lineSpacing <float>))
+Output (stdout = ONE single-line pure-ASCII SKILL S-expression, or empty on
+standalone --mode slots cancel):
+  Cancel (v1/v2 clean):   ((ok nil))
+  Cancel (v2 dirty):      ((ok t) (action "apply_fonts_only")
+                           (registerFonts nil|((k path idx) ...))
+                           (slotAssignments ((oaSlot keyOrNil) ...)))
+  Cancel (slots):         <empty stdout, exit 0>
+  OK (slots):             ((ok t) (action "apply_fonts_only")
+                           (registerFonts nil|((k path idx) ...))
+                           (slotAssignments ((oaSlot keyOrNil) ...)))
+  OK (v2):                ((ok t) (text "...") (font "...") (style "...") (color "...")
+                           (height <float>) (justify "...") (orient "...")
+                           (lineSpacing <float>) (fallback "...")
+                           (registerFont nil|("<key>" "<path>" <ttcIdx>))
+                           (registerFonts nil|(("<key>" "<path>" <ttcIdx>) ...))
+                           (slotAssignments nil|(("<oaSlot>" "<key>"|nil) ...)))
+  OK (v1):                ((ok t) (text "...") (renderMode "...") (height <float>)
+                           (justify "...") (orient "...") (fontStyle "...") (lpp "...")
+                           (lineSpacing <float>))
 """
 
 import argparse
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 
-DEFAULT_V2_FALLBACK = "[CNNote] Install cnfont_v2 SKILL to view"
+DEFAULT_V2_FALLBACK = "[CNote] Install CNote SKILL to view"
+DEFAULT_OA_SLOTS = [
+    "stick", "roman", "gothic", "fixed",
+    "euroStyle", "milSpec", "script", "swedish",
+]
 HEIGHT_PRESETS = ["0.0625", "0.075", "0.1", "0.125", "0.15", "0.2", "0.25"]
 JUSTIFY_CHOICES = [
     "lowerLeft", "centerLeft", "upperLeft",
@@ -69,6 +87,7 @@ V1_LPP_ITEMS = [
 ]
 
 HEX_DIGITS = set("0123456789abcdefABCDEF")
+NATIVE_BADGE_RE = re.compile(r"\[Native:\s*([A-Za-z0-9_+-]+)\]")
 
 
 # ---------------------------------------------------------------------------
@@ -173,6 +192,420 @@ def sanitize_font_key(filepath: str, existing: list) -> str:
     return f"{key}-{idx}"
 
 
+def canonical_path(filepath: str) -> str:
+    if not filepath:
+        return ""
+    try:
+        return os.path.realpath(filepath)
+    except OSError:
+        return os.path.abspath(filepath)
+
+
+def _clean_fc_env() -> dict:
+    """Subprocess env for system fc-query/fc-list (strips Cadence LD_LIBRARY_PATH)."""
+    env = dict(os.environ)
+    env.pop("LD_LIBRARY_PATH", None)
+    return env
+
+
+def probe_font_file(filepath: str) -> tuple:
+    """
+    Quickly probe a font file for (ps_name, ttc_idx, eligible) using fc-query/fc-list.
+    Never hangs (short timeout); fails safe to ("", 0, False).
+    A font is Native-TTF eligible in the current Virtuoso session when it is a
+    single-face .ttf/.otf whose canonical path is indexed by active Fontconfig
+    with a non-empty space-free PostScript name.
+    """
+    real_target = canonical_path(filepath)
+    is_ttc = filepath.lower().endswith(".ttc")
+    ps_name = ""
+    ttc_idx = 0
+
+    fc_query = shutil.which("fc-query") or (
+        "/usr/bin/fc-query" if os.path.isfile("/usr/bin/fc-query") else None
+    )
+    fc_list = shutil.which("fc-list") or (
+        "/usr/bin/fc-list" if os.path.isfile("/usr/bin/fc-list") else None
+    )
+    env = _clean_fc_env()
+
+    if fc_query and os.path.isfile(filepath):
+        try:
+            proc = subprocess.run(
+                [fc_query, "--format=%{index}\t%{postscriptname}\n", filepath],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=1.5,
+                env=env,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                faces = []
+                for line in proc.stdout.splitlines():
+                    parts = line.split("\t")
+                    if len(parts) >= 2:
+                        try:
+                            idx = int(parts[0].strip())
+                        except ValueError:
+                            idx = 0
+                        ps = parts[1].strip()
+                        faces.append((idx, ps))
+                if faces:
+                    chosen = None
+                    if is_ttc:
+                        for idx, ps in faces:
+                            low = ps.lower()
+                            if "sc" in low and "mono" not in low:
+                                chosen = (idx, ps)
+                                break
+                        if chosen is None:
+                            for idx, ps in faces:
+                                if "sc" in ps.lower():
+                                    chosen = (idx, ps)
+                                    break
+                    if chosen is None:
+                        chosen = faces[0]
+                    ttc_idx, ps_name = chosen
+        except Exception:
+            pass
+
+    if is_ttc:
+        return (ps_name, ttc_idx, False)
+
+    eligible = False
+    if fc_list and real_target:
+        queries = []
+        if ps_name and " " not in ps_name:
+            queries.append([fc_list, f":postscriptname={ps_name}", "--format=%{file}\t%{postscriptname}\n"])
+        queries.append([fc_list, "--format=%{file}\t%{postscriptname}\n"])
+        for cmd in queries:
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    timeout=1.5,
+                    env=env,
+                )
+                if proc.returncode != 0 or not proc.stdout:
+                    continue
+                matched = False
+                for line in proc.stdout.splitlines():
+                    parts = line.split("\t")
+                    if len(parts) < 2:
+                        continue
+                    fpath = parts[0].strip()
+                    ps = parts[1].strip()
+                    if not fpath or fpath.lower().endswith(".ttc"):
+                        continue
+                    if not ps or " " in ps:
+                        continue
+                    if fpath == filepath or canonical_path(fpath) == real_target:
+                        ps_name = ps
+                        eligible = True
+                        matched = True
+                        break
+                if matched:
+                    break
+            except Exception:
+                continue
+
+    return (ps_name, ttc_idx, eligible)
+
+
+# ---------------------------------------------------------------------------
+# Backend-Independent Font Pool & OA Slot Mapping State Model
+# ---------------------------------------------------------------------------
+
+class FontSlotState:
+    """Tracks font pool, Fontconfig eligibility, newly added fonts, and OA slot rows."""
+
+    def __init__(
+        self,
+        oa_slots: list,
+        font_pool: list,
+        rows: list,
+        native_ready: bool = True,
+        new_fonts: list = None,
+        last_added_key=None,
+        legacy_labels: dict = None,
+    ):
+        self.oa_slots = list(oa_slots) if oa_slots else list(DEFAULT_OA_SLOTS)
+        self.font_pool = [dict(m) for m in font_pool]
+        self.rows = [[str(s), str(k)] for s, k in rows]
+        self.native_ready = bool(native_ready)
+        self.new_fonts = [tuple(x) for x in (new_fonts or [])]
+        self.last_added_key = last_added_key
+        self.legacy_labels = dict(legacy_labels or {})
+
+    @classmethod
+    def from_config(cls, cfg: dict) -> "FontSlotState":
+        oa_slots = list(cfg.get("oaSlots") or DEFAULT_OA_SLOTS)
+        native_ready = bool(cfg.get("nativeReady", True))
+        legacy_labels = dict(cfg.get("fontLabels") or {})
+        raw_meta = cfg.get("fontMeta") or []
+        raw_fonts = list(cfg.get("fonts") or [])
+        raw_slots = list(cfg.get("slots") or [])
+
+        meta_by_key = {}
+        ordered_keys = []
+
+        def ensure_key(key: str, meta: dict = None):
+            if not key:
+                return
+            if key not in meta_by_key:
+                ordered_keys.append(key)
+                meta_by_key[key] = {
+                    "key": key,
+                    "path": "",
+                    "ttcIdx": 0,
+                    "psName": "",
+                    "eligible": True,
+                    "isNew": False,
+                }
+            if meta:
+                entry = meta_by_key[key]
+                if meta.get("path"):
+                    entry["path"] = str(meta["path"])
+                if "ttcIdx" in meta and meta["ttcIdx"] is not None:
+                    try:
+                        entry["ttcIdx"] = int(meta["ttcIdx"])
+                    except (TypeError, ValueError):
+                        pass
+                if meta.get("psName"):
+                    entry["psName"] = str(meta["psName"])
+                if "eligible" in meta and meta["eligible"] is not None:
+                    entry["eligible"] = bool(meta["eligible"])
+
+        for m in raw_meta:
+            if isinstance(m, dict) and str(m.get("key", "")).strip():
+                ensure_key(str(m["key"]).strip(), m)
+
+        for fk in raw_fonts:
+            fks = str(fk).strip()
+            if fks:
+                ensure_key(fks)
+
+        # Build initial active rows from explicit slots -> fontMeta.slot -> legacy fontLabels
+        rows = []
+        used_slots = set()
+        if raw_slots:
+            for item in raw_slots:
+                if isinstance(item, (list, tuple)) and len(item) >= 2:
+                    s = str(item[0] or "").strip()
+                    fk = str(item[1] or "").strip() if item[1] is not None else ""
+                    if s in oa_slots and fk and s not in used_slots:
+                        ensure_key(fk)
+                        rows.append([s, fk])
+                        used_slots.add(s)
+        else:
+            slot_to_key = {}
+            for m in raw_meta:
+                if isinstance(m, dict):
+                    s = str(m.get("slot") or "").strip()
+                    fk = str(m.get("key") or "").strip()
+                    if s in oa_slots and fk and s not in slot_to_key:
+                        slot_to_key[s] = fk
+            if not slot_to_key and legacy_labels:
+                for fk, lbl in legacy_labels.items():
+                    match = NATIVE_BADGE_RE.search(str(lbl))
+                    if match:
+                        s = match.group(1)
+                        if s in oa_slots and s not in slot_to_key:
+                            slot_to_key[s] = fk
+            for s in oa_slots:
+                if s in slot_to_key:
+                    fk = slot_to_key[s]
+                    ensure_key(fk)
+                    rows.append([s, fk])
+                    used_slots.add(s)
+
+        font_pool = [meta_by_key[k] for k in ordered_keys]
+        return cls(
+            oa_slots=oa_slots,
+            font_pool=font_pool,
+            rows=rows,
+            native_ready=native_ready,
+            new_fonts=[],
+            last_added_key=None,
+            legacy_labels=legacy_labels,
+        )
+
+    def clone(self) -> "FontSlotState":
+        return FontSlotState(
+            oa_slots=self.oa_slots,
+            font_pool=self.font_pool,
+            rows=self.rows,
+            native_ready=self.native_ready,
+            new_fonts=self.new_fonts,
+            last_added_key=None,  # per-visit tracking for sub-dialog auto-select
+            legacy_labels=self.legacy_labels,
+        )
+
+    def get_meta(self, font_key: str):
+        for m in self.font_pool:
+            if m["key"] == font_key:
+                return m
+        return None
+
+    def font_keys(self) -> list:
+        return [m["key"] for m in self.font_pool]
+
+    def find_duplicate(self, filepath: str, ttc_idx: int = 0):
+        target_real = canonical_path(filepath)
+        if not target_real:
+            return None
+        for m in self.font_pool:
+            mp = m.get("path") or ""
+            if not mp:
+                continue
+            if canonical_path(mp) == target_real and int(m.get("ttcIdx", 0)) == int(ttc_idx):
+                return m["key"]
+        return None
+
+    def add_font_file(self, filepath: str, probe_fn=None) -> tuple:
+        """
+        Add a font file into the session pool with canonical-path + ttcIdx dedup.
+        Returns (added: bool, font_key: str, meta: dict).
+        """
+        prober = probe_fn if probe_fn is not None else probe_font_file
+        ps_name, ttc_idx, eligible = prober(filepath)
+        dup_key = self.find_duplicate(filepath, ttc_idx)
+        if dup_key is not None:
+            return (False, dup_key, self.get_meta(dup_key))
+
+        # Also check ttcIdx=0 duplicate for .ttf/.otf if probed differently
+        if ttc_idx != 0:
+            dup0 = self.find_duplicate(filepath, 0)
+            if dup0 is not None and not filepath.lower().endswith(".ttc"):
+                return (False, dup0, self.get_meta(dup0))
+
+        fkey = sanitize_font_key(filepath, self.font_keys())
+        meta = {
+            "key": fkey,
+            "path": filepath,
+            "ttcIdx": int(ttc_idx),
+            "psName": ps_name or "",
+            "eligible": bool(eligible),
+            "isNew": True,
+        }
+        self.font_pool.append(meta)
+        self.new_fonts.append((fkey, filepath, int(ttc_idx)))
+        self.last_added_key = fkey
+        return (True, fkey, meta)
+
+    def first_unused_slot(self):
+        used = {r[0] for r in self.rows}
+        for s in self.oa_slots:
+            if s not in used:
+                return s
+        return None
+
+    def suggest_new_row_font(self) -> str:
+        if not self.font_pool:
+            return ""
+        mapped = {r[1] for r in self.rows}
+        # 1. Most recently added unmapped font
+        for fkey, _path, _idx in reversed(self.new_fonts):
+            if fkey not in mapped and self.get_meta(fkey) is not None:
+                return fkey
+        # 2. First unmapped Fontconfig-eligible font
+        for m in self.font_pool:
+            if m["key"] not in mapped and m.get("eligible", True):
+                return m["key"]
+        # 3. First unmapped font (any)
+        for m in self.font_pool:
+            if m["key"] not in mapped:
+                return m["key"]
+        # 4. Fallback to first font in pool
+        return self.font_pool[0]["key"]
+
+    def can_add_row(self) -> bool:
+        return len(self.rows) < len(self.oa_slots) and len(self.font_pool) > 0
+
+    def add_row(self):
+        slot = self.first_unused_slot()
+        if slot is None or not self.font_pool:
+            return None
+        fkey = self.suggest_new_row_font()
+        self.rows.append([slot, fkey])
+        return (len(self.rows) - 1, slot, fkey)
+
+    def remove_row(self, idx: int):
+        if 0 <= idx < len(self.rows):
+            return tuple(self.rows.pop(idx))
+        return None
+
+    def change_row_slot(self, idx: int, new_slot: str) -> tuple:
+        """
+        Change row idx's OA slot to new_slot. If another row already uses new_slot,
+        cleanly swap their OA slots so duplicates are impossible.
+        Returns (changed: bool, swapped_idx: int|None, old_slot: str, new_slot: str).
+        """
+        if not (0 <= idx < len(self.rows)) or new_slot not in self.oa_slots:
+            return (False, None, "", new_slot)
+        old_slot = self.rows[idx][0]
+        if new_slot == old_slot:
+            return (False, None, old_slot, new_slot)
+        swapped_idx = None
+        for j, r in enumerate(self.rows):
+            if j != idx and r[0] == new_slot:
+                r[0] = old_slot
+                swapped_idx = j
+                break
+        self.rows[idx][0] = new_slot
+        return (True, swapped_idx, old_slot, new_slot)
+
+    def change_row_font(self, idx: int, new_font_key: str) -> bool:
+        if 0 <= idx < len(self.rows) and new_font_key:
+            self.rows[idx][1] = new_font_key
+            return True
+        return False
+
+    def slot_for_font(self, font_key: str):
+        for s, fk in self.rows:
+            if fk == font_key:
+                return s
+        return None
+
+    def row_font_label(self, meta: dict) -> str:
+        key = meta["key"]
+        if self.native_ready and not meta.get("eligible", True):
+            return f"{key}  [仅矢量]"
+        return key
+
+    def main_dropdown_label(self, font_key: str, use_live: bool = True) -> str:
+        if not use_live and font_key in self.legacy_labels:
+            return self.legacy_labels[font_key]
+        if self.native_ready:
+            slot = self.slot_for_font(font_key)
+            meta = self.get_meta(font_key)
+            if slot and (meta is None or meta.get("eligible", True)):
+                return f"{font_key}  [Native: {slot}]"
+        return f"{font_key}  [Vector Overlay]"
+
+    def full_slot_assignments(self) -> list:
+        """Return all OA slots in canonical order as [(oaSlot, fontKeyOrNone), ...]."""
+        slot_map = {}
+        for s, fk in self.rows:
+            if s in self.oa_slots and s not in slot_map:
+                slot_map[s] = fk
+        return [(s, slot_map.get(s)) for s in self.oa_slots]
+
+    def register_font_for_key(self, font_key: str):
+        for item in self.new_fonts:
+            if item[0] == font_key:
+                return item
+        return None
+
+    def status_summary(self) -> str:
+        base = f"原生槽位: {len(self.rows)}/{len(self.oa_slots)}  |  字体池: {len(self.font_pool)}"
+        if not self.native_ready:
+            base += "  |  当前为矢量兼容模式"
+        return base
+
+
 def decode_init_hex(hex_str: str) -> dict:
     if not hex_str:
         return {}
@@ -191,11 +624,11 @@ def normalize_config(mode: str, raw: dict) -> dict:
         text = str(text)
 
     try:
-        height = float(raw.get("height", 0.1 if mode == "v2" else 0.0625))
+        height = float(raw.get("height", 0.1 if mode != "v1" else 0.0625))
         if height <= 0:
-            height = 0.1 if mode == "v2" else 0.0625
+            height = 0.1 if mode != "v1" else 0.0625
     except (TypeError, ValueError):
-        height = 0.1 if mode == "v2" else 0.0625
+        height = 0.1 if mode != "v1" else 0.0625
 
     try:
         line_spacing = float(raw.get("lineSpacing", 1.25))
@@ -230,17 +663,36 @@ def normalize_config(mode: str, raw: dict) -> dict:
         "status": status,
     }
 
-    if mode == "v2":
+    if mode in ("v2", "slots"):
+        raw_meta = raw.get("fontMeta")
+        font_meta = []
+        if isinstance(raw_meta, list):
+            for entry in raw_meta:
+                if isinstance(entry, dict) and str(entry.get("key", "")).strip():
+                    font_meta.append({
+                        "key": str(entry["key"]).strip(),
+                        "path": str(entry.get("path") or ""),
+                        "ttcIdx": int(entry.get("ttcIdx", 0) or 0),
+                        "psName": str(entry.get("psName") or ""),
+                        "eligible": bool(entry.get("eligible", True)),
+                        "slot": str(entry["slot"]).strip() if entry.get("slot") else None,
+                    })
+
         fonts = raw.get("fonts", None)
-        if not isinstance(fonts, list) or not fonts:
-            fonts = ["sarasa-regular", "sarasa-bold"]
+        if isinstance(fonts, list) and fonts:
+            fonts = [str(f).strip() for f in fonts if str(f).strip()]
         else:
-            fonts = [str(f) for f in fonts if str(f).strip()]
-            if not fonts:
-                fonts = ["sarasa-regular", "sarasa-bold"]
+            fonts = []
+        for m in font_meta:
+            if m["key"] not in fonts:
+                fonts.append(m["key"])
+        if not fonts:
+            fonts = ["sarasa-regular", "sarasa-bold"]
+
         font = str(raw.get("font", fonts[0]) or fonts[0])
         if font not in fonts:
             fonts.append(font)
+
         style = str(raw.get("style", "stroke") or "stroke")
         if style not in ("stroke", "solid"):
             style = "stroke"
@@ -248,6 +700,7 @@ def normalize_config(mode: str, raw: dict) -> dict:
         valid_colors = [c[0] for c in V2_COLOR_ITEMS]
         if color not in valid_colors:
             color = "white"
+
         raw_fl = raw.get("fontLabels")
         font_labels = {}
         if isinstance(raw_fl, dict):
@@ -256,11 +709,47 @@ def normalize_config(mode: str, raw: dict) -> dict:
                 vs = str(v).strip()
                 if ks and vs:
                     font_labels[ks] = vs
+
+        raw_oa = raw.get("oaSlots")
+        oa_slots = []
+        if isinstance(raw_oa, list):
+            for s in raw_oa:
+                ss = str(s).strip()
+                if ss and ss not in oa_slots:
+                    oa_slots.append(ss)
+        if not oa_slots:
+            oa_slots = list(DEFAULT_OA_SLOTS)
+
+        raw_slots = raw.get("slots")
+        slots = []
+        seen_slots = set()
+        if isinstance(raw_slots, list):
+            for pair in raw_slots:
+                if isinstance(pair, (list, tuple)) and len(pair) >= 2:
+                    s = str(pair[0] or "").strip()
+                    fk = str(pair[1] or "").strip() if pair[1] is not None else ""
+                    if s in oa_slots and fk and s not in seen_slots:
+                        slots.append([s, fk])
+                        seen_slots.add(s)
+
+        if "nativeReady" in raw:
+            native_ready = bool(raw.get("nativeReady"))
+        elif mode == "slots":
+            native_ready = True
+        else:
+            native_ready = bool(slots) or any(
+                "[Native:" in v for v in font_labels.values()
+            )
+
         fallback = str(raw.get("fallback", DEFAULT_V2_FALLBACK) or DEFAULT_V2_FALLBACK)
         cfg.update({
             "fonts": fonts,
             "font": font,
             "fontLabels": font_labels,
+            "fontMeta": font_meta,
+            "oaSlots": oa_slots,
+            "slots": slots,
+            "nativeReady": native_ready,
             "style": style,
             "color": color,
             "fallback": fallback,
@@ -283,8 +772,61 @@ def normalize_config(mode: str, raw: dict) -> dict:
     return cfg
 
 
+def _format_reg_fonts_sexp(reg_fonts) -> str:
+    if not reg_fonts or not isinstance(reg_fonts, (list, tuple)):
+        return "nil"
+    entries = []
+    for item in reg_fonts:
+        if isinstance(item, (list, tuple)) and len(item) >= 2:
+            key = str(item[0])
+            path = str(item[1])
+            idx = int(item[2]) if len(item) >= 3 else 0
+            entries.append(f"({skill_quote(key)} {skill_quote(path)} {idx})")
+    if not entries:
+        return "nil"
+    return "(" + " ".join(entries) + ")"
+
+
+def _format_slot_assignments_sexp(slot_assignments) -> str:
+    if not slot_assignments or not isinstance(slot_assignments, (list, tuple)):
+        return "nil"
+    entries = []
+    for item in slot_assignments:
+        if isinstance(item, (list, tuple)) and len(item) >= 2:
+            oa_slot = str(item[0])
+            fkey = item[1]
+            val = skill_quote(str(fkey)) if (fkey is not None and str(fkey) != "") else "nil"
+            entries.append(f"({skill_quote(oa_slot)} {val})")
+    if not entries:
+        return "nil"
+    return "(" + " ".join(entries) + ")"
+
+
 def build_result_sexp(mode: str, result: dict) -> str:
-    if not result or not result.get("ok"):
+    if mode == "slots":
+        if not result or not result.get("ok"):
+            return ""
+        reg_fonts_sexp = _format_reg_fonts_sexp(result.get("registerFonts"))
+        slots_sexp = _format_slot_assignments_sexp(result.get("slotAssignments"))
+        return (
+            f'((ok t) (action "apply_fonts_only") '
+            f"(registerFonts {reg_fonts_sexp}) "
+            f"(slotAssignments {slots_sexp}))"
+        )
+
+    if not result:
+        return "((ok nil))"
+
+    if mode == "v2" and result.get("action") == "apply_fonts_only":
+        reg_fonts_sexp = _format_reg_fonts_sexp(result.get("registerFonts"))
+        slots_sexp = _format_slot_assignments_sexp(result.get("slotAssignments"))
+        return (
+            f'((ok t) (action "apply_fonts_only") '
+            f"(registerFonts {reg_fonts_sexp}) "
+            f"(slotAssignments {slots_sexp}))"
+        )
+
+    if not result.get("ok"):
         return "((ok nil))"
 
     text_esc = utf8_to_ascii_escapes(result["text"])
@@ -298,6 +840,8 @@ def build_result_sexp(mode: str, result: dict) -> str:
             )
         else:
             reg_sexp = "nil"
+        reg_fonts_sexp = _format_reg_fonts_sexp(result.get("registerFonts"))
+        slots_sexp = _format_slot_assignments_sexp(result.get("slotAssignments"))
         fallback_str = result.get("fallback", DEFAULT_V2_FALLBACK) or DEFAULT_V2_FALLBACK
         parts = [
             "(ok t)",
@@ -311,6 +855,8 @@ def build_result_sexp(mode: str, result: dict) -> str:
             f"(lineSpacing {format_skill_float(result['lineSpacing'])})",
             f"(fallback {skill_quote(str(fallback_str))})",
             f"(registerFont {reg_sexp})",
+            f"(registerFonts {reg_fonts_sexp})",
+            f"(slotAssignments {slots_sexp})",
         ]
         return "(" + " ".join(parts) + ")"
     else:
@@ -330,7 +876,6 @@ def build_result_sexp(mode: str, result: dict) -> str:
 
 def validate_inputs(mode: str, text: str, height_str: str, ls_str: str, fallback_str: str = ""):
     """Validate form fields. Returns (err_msg_or_None, parsed_height, parsed_ls, clean_fallback)."""
-    # Normalize CRLF / CR to LF
     clean_text = text.replace("\r\n", "\n").replace("\r", "\n")
     if not clean_text or not clean_text.strip():
         return ("注释内容不能为空", None, None, None)
@@ -382,8 +927,111 @@ def default_font_dir() -> str:
 # Backend 1: GTK3 (Primary — native IBus/Fcitx IME + Pango CJK)
 # ---------------------------------------------------------------------------
 
-def run_gtk_gui(cfg: dict, auto_submit_ms=None, test_text=None):
-    # Ensure GTK3 binds to Virtuoso's X11 DISPLAY (not a stray $XDG_RUNTIME_DIR/wayland-0 socket).
+GTK_DARK_CSS = b"""
+window.cn-dialog { background-color: #2b2d30; color: #e8eaed; }
+window.cn-dialog label { color: #dfe1e5; }
+window.cn-dialog label:disabled { color: #888c94; }
+window.cn-dialog label.cn-status { color: #9aa0a6; font-size: 11px; }
+window.cn-dialog label.cn-hint { color: #9aa0a6; font-size: 11px; }
+window.cn-dialog label.cn-subtitle { color: #c5c9d1; font-size: 12px; font-weight: bold; }
+window.cn-dialog label.cn-col-hdr { color: #aeb4be; font-size: 11px; font-weight: bold; }
+window.cn-dialog label.cn-arrow { color: #9aa0a6; font-size: 14px; font-weight: bold; }
+window.cn-dialog label.cn-info { color: #7cc4fa; font-size: 11px; }
+window.cn-dialog label.cn-empty { color: #888c94; font-size: 12px; }
+window.cn-dialog label.cn-error { color: #ff8a80; font-weight: bold; }
+window.cn-dialog separator { background-color: #42454a; min-height: 1px; }
+window.cn-dialog scrolledwindow.cn-slot-scroll {
+    background-color: #222427;
+    border: 1px solid #44474c;
+    border-radius: 4px;
+}
+window.cn-dialog scrolledwindow.cn-slot-scroll viewport,
+window.cn-dialog scrolledwindow.cn-slot-scroll box {
+    background-color: #222427;
+}
+window.cn-dialog textview { font-family: "Sarasa UI SC", "Noto Sans CJK SC", "Sans"; font-size: 13pt; }
+window.cn-dialog textview text { background-color: #1e1f22; color: #f1f3f4; caret-color: #6ab0ff; }
+window.cn-dialog entry { background-image: none; background-color: #1e1f22; color: #f1f3f4; border: 1px solid #55585a; caret-color: #6ab0ff; }
+window.cn-dialog entry:disabled { background-color: #242629; color: #888c94; border-color: #3f4247; }
+window.cn-dialog button { background-image: none; background-color: #3c3f41; color: #f1f3f4; border: 1px solid #5a5d61; box-shadow: none; text-shadow: none; }
+window.cn-dialog button:hover { background-color: #4b4f52; }
+window.cn-dialog button:active { background-color: #2e3033; }
+window.cn-dialog button:disabled { background-color: #303236; color: #888c94; border-color: #42454a; }
+window.cn-dialog button label { color: #f1f3f4; }
+window.cn-dialog button:disabled label { color: #888c94; }
+window.cn-dialog button.cn-new-btn { background-color: #323a45; border-color: #4c6482; padding: 4px 14px; }
+window.cn-dialog button.cn-new-btn:hover { background-color: #3b4757; }
+window.cn-dialog button.cn-new-btn:disabled { background-color: #2d2f33; border-color: #3f4247; }
+window.cn-dialog button.cn-remove-btn { background-color: #383a3e; border-color: #52555a; padding: 2px 8px; min-width: 28px; }
+window.cn-dialog button.cn-remove-btn:hover { background-color: #5c2b2e; border-color: #a84a4f; }
+window.cn-dialog button.cn-remove-btn:hover label { color: #ffd6d6; }
+window.cn-dialog combobox button.combo { background-image: none; background-color: #1e1f22; color: #f1f3f4; border: 1px solid #55585a; box-shadow: none; text-shadow: none; }
+window.cn-dialog combobox button.combo:hover { background-color: #2a2c30; }
+window.cn-dialog combobox button.combo:disabled { background-color: #242629; color: #888c94; border-color: #3f4247; }
+window.cn-dialog combobox cellview,
+window.cn-dialog combobox button.combo arrow { color: #f1f3f4; }
+window.cn-dialog combobox:disabled cellview,
+window.cn-dialog combobox button.combo:disabled cellview,
+window.cn-dialog combobox button.combo:disabled arrow { color: #888c94; }
+window.cn-dialog button.suggested-action { background-image: none; background-color: #3574f0; color: #ffffff; border: 1px solid #4c86f7; font-weight: bold; }
+window.cn-dialog button.suggested-action:hover { background-color: #4280f5; }
+window.cn-dialog button.suggested-action label { color: #ffffff; }
+menu, .menu, window.popup, window.popup decoration, window.popup menu,
+combobox window.popup, combobox window.popup menu,
+window.popup scrolledwindow, window.popup viewport,
+popover, popover.menu, popover.background {
+    background-image: none;
+    background-color: #2b2d30;
+    color: #f0f2f5;
+    border: 1px solid #4a4d52;
+    box-shadow: none;
+}
+menu > arrow, window.popup menu > arrow {
+    background-image: none;
+    background-color: #2b2d30;
+    color: #dfe1e5;
+}
+menu menuitem, .menu menuitem, window.popup menuitem,
+combobox window.popup menuitem, popover menuitem {
+    background-image: none;
+    background-color: #2b2d30;
+    color: #f0f2f5;
+}
+menu menuitem *, .menu menuitem *,
+window.popup menuitem *, combobox window.popup menuitem *,
+popover menuitem * {
+    color: #f0f2f5;
+}
+menu menuitem:disabled, .menu menuitem:disabled,
+window.popup menuitem:disabled, window.popup menuitem:disabled * {
+    color: #888c94;
+}
+menu menuitem:hover, .menu menuitem:hover,
+window.popup menuitem:hover, combobox window.popup menuitem:hover,
+popover menuitem:hover {
+    background-image: none;
+    background-color: #2b79d7;
+    color: #ffffff;
+}
+menu menuitem:hover *, .menu menuitem:hover *,
+window.popup menuitem:hover *, combobox window.popup menuitem:hover *,
+popover menuitem:hover * {
+    color: #ffffff;
+}
+window.popup treeview.view, combobox window.popup treeview.view {
+    background-image: none;
+    background-color: #2b2d30;
+    color: #f0f2f5;
+}
+window.popup treeview.view:selected, combobox window.popup treeview.view:selected {
+    background-image: none;
+    background-color: #2b79d7;
+    color: #ffffff;
+}
+"""
+
+
+def _gtk_init_and_theme():
     if os.environ.get("DISPLAY"):
         os.environ.setdefault("GDK_BACKEND", "x11")
     import gi
@@ -402,103 +1050,9 @@ def run_gtk_gui(cfg: dict, auto_submit_ms=None, test_text=None):
         except Exception:
             pass
 
-    mode = cfg["mode"]
-    action = cfg["action"]
-    is_edit = (action == "edit")
-    title = (
-        ("CN Note v2 — 编辑中文注释" if is_edit else "CN Note v2 — 放置中文注释")
-        if mode == "v2"
-        else ("CN Note — 编辑中文注释" if is_edit else "CN Note — 放置中文注释")
-    )
-
-    result_holder = {"result": None}
-    registered_fonts = {}  # key -> (key, path, ttcIdx)
-
-    # High-contrast dark CSS for dialog, popup combo menus, and disabled states
-    css = b"""
-    window.cn-dialog { background-color: #2b2d30; color: #e8eaed; }
-    window.cn-dialog label { color: #dfe1e5; }
-    window.cn-dialog label:disabled { color: #888c94; }
-    window.cn-dialog label.cn-status { color: #9aa0a6; font-size: 11px; }
-    window.cn-dialog label.cn-hint { color: #9aa0a6; font-size: 11px; }
-    window.cn-dialog label.cn-error { color: #ff8a80; font-weight: bold; }
-    window.cn-dialog textview { font-family: "Sarasa UI SC", "Noto Sans CJK SC", "Sans"; font-size: 13pt; }
-    window.cn-dialog textview text { background-color: #1e1f22; color: #f1f3f4; caret-color: #6ab0ff; }
-    window.cn-dialog entry { background-image: none; background-color: #1e1f22; color: #f1f3f4; border: 1px solid #55585a; caret-color: #6ab0ff; }
-    window.cn-dialog entry:disabled { background-color: #242629; color: #888c94; border-color: #3f4247; }
-    window.cn-dialog button { background-image: none; background-color: #3c3f41; color: #f1f3f4; border: 1px solid #5a5d61; box-shadow: none; text-shadow: none; }
-    window.cn-dialog button:hover { background-color: #4b4f52; }
-    window.cn-dialog button:active { background-color: #2e3033; }
-    window.cn-dialog button:disabled { background-color: #303236; color: #888c94; border-color: #42454a; }
-    window.cn-dialog button label { color: #f1f3f4; }
-    window.cn-dialog button:disabled label { color: #888c94; }
-    window.cn-dialog combobox button.combo { background-image: none; background-color: #1e1f22; color: #f1f3f4; border: 1px solid #55585a; box-shadow: none; text-shadow: none; }
-    window.cn-dialog combobox button.combo:hover { background-color: #2a2c30; }
-    window.cn-dialog combobox button.combo:disabled { background-color: #242629; color: #888c94; border-color: #3f4247; }
-    window.cn-dialog combobox cellview,
-    window.cn-dialog combobox button.combo arrow { color: #f1f3f4; }
-    window.cn-dialog combobox:disabled cellview,
-    window.cn-dialog combobox button.combo:disabled cellview,
-    window.cn-dialog combobox button.combo:disabled arrow { color: #888c94; }
-    window.cn-dialog button.suggested-action { background-image: none; background-color: #3574f0; color: #ffffff; border: 1px solid #4c86f7; font-weight: bold; }
-    window.cn-dialog button.suggested-action:hover { background-color: #4280f5; }
-    window.cn-dialog button.suggested-action label { color: #ffffff; }
-    menu, .menu, window.popup, window.popup decoration, window.popup menu,
-    combobox window.popup, combobox window.popup menu,
-    window.popup scrolledwindow, window.popup viewport,
-    popover, popover.menu, popover.background {
-        background-image: none;
-        background-color: #2b2d30;
-        color: #f0f2f5;
-        border: 1px solid #4a4d52;
-        box-shadow: none;
-    }
-    menu > arrow, window.popup menu > arrow {
-        background-image: none;
-        background-color: #2b2d30;
-        color: #dfe1e5;
-    }
-    menu menuitem, .menu menuitem, window.popup menuitem,
-    combobox window.popup menuitem, popover menuitem {
-        background-image: none;
-        background-color: #2b2d30;
-        color: #f0f2f5;
-    }
-    menu menuitem *, .menu menuitem *,
-    window.popup menuitem *, combobox window.popup menuitem *,
-    popover menuitem * {
-        color: #f0f2f5;
-    }
-    menu menuitem:disabled, .menu menuitem:disabled,
-    window.popup menuitem:disabled, window.popup menuitem:disabled * {
-        color: #888c94;
-    }
-    menu menuitem:hover, .menu menuitem:hover,
-    window.popup menuitem:hover, combobox window.popup menuitem:hover,
-    popover menuitem:hover {
-        background-image: none;
-        background-color: #2b79d7;
-        color: #ffffff;
-    }
-    menu menuitem:hover *, .menu menuitem:hover *,
-    window.popup menuitem:hover *, combobox window.popup menuitem:hover *,
-    popover menuitem:hover * {
-        color: #ffffff;
-    }
-    window.popup treeview.view, combobox window.popup treeview.view {
-        background-image: none;
-        background-color: #2b2d30;
-        color: #f0f2f5;
-    }
-    window.popup treeview.view:selected, combobox window.popup treeview.view:selected {
-        background-image: none;
-        background-color: #2b79d7;
-        color: #ffffff;
-    }
-    """
     provider = Gtk.CssProvider()
     try:
-        provider.load_from_data(css)
+        provider.load_from_data(GTK_DARK_CSS)
         Gtk.StyleContext.add_provider_for_screen(
             Gdk.Screen.get_default(),
             provider,
@@ -506,6 +1060,381 @@ def run_gtk_gui(cfg: dict, auto_submit_ms=None, test_text=None):
         )
     except Exception:
         pass
+
+    return Gtk, Gdk, GLib
+
+
+def open_gtk_slot_dialog(
+    Gtk,
+    Gdk,
+    GLib,
+    parent_win,
+    state: FontSlotState,
+    standalone: bool = False,
+    auto_submit_ms=None,
+):
+    """
+    Show the unified Font / TTF Slot Mapping dialog (wireframe layout).
+    Returns (confirmed: bool, updated_state: FontSlotState | None).
+    """
+    draft = state.clone()
+    outcome = {"ok": False}
+    alive = {"open": True}
+    suppress = {"active": False}
+    row_widgets = []  # list of (orig_cb, new_cb)
+
+    dlg = Gtk.Window(title="CNote - 字体与映射管理")
+    dlg.get_style_context().add_class("cn-dialog")
+    dlg.set_default_size(640, 465)
+    dlg.set_border_width(14)
+    if parent_win is not None and not standalone:
+        dlg.set_transient_for(parent_win)
+        dlg.set_modal(True)
+        dlg.set_position(Gtk.WindowPosition.CENTER_ON_PARENT)
+    else:
+        dlg.set_position(Gtk.WindowPosition.CENTER)
+
+    root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+    dlg.add(root)
+
+    # 1. Top bar: subtitle on left + "添加 ttf" button on right
+    top_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    sub_lbl = Gtk.Label(label="Cadence 原生字体槽位映射 (最多 8 个)")
+    sub_lbl.set_xalign(0.0)
+    sub_lbl.get_style_context().add_class("cn-subtitle")
+    add_ttf_btn = Gtk.Button(label="添加 ttf")
+    top_bar.pack_start(sub_lbl, True, True, 0)
+    top_bar.pack_end(add_ttf_btn, False, False, 0)
+    root.pack_start(top_bar, False, False, 0)
+
+    # Shared size groups for crisp column alignment
+    sg_orig = Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL)
+    sg_arrow = Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL)
+    sg_rm = Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL)
+
+    # 2. Column headers: 原 (Cadence 原生槽位)  |  新 (目标 TTF 字体)
+    hdr_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    hdr_row.set_margin_start(10)
+    hdr_row.set_margin_end(14)
+
+    hdr_orig = Gtk.Label(label="原 (Cadence 原生槽位)")
+    hdr_orig.set_xalign(0.0)
+    hdr_orig.set_size_request(185, -1)
+    hdr_orig.get_style_context().add_class("cn-col-hdr")
+    sg_orig.add_widget(hdr_orig)
+
+    hdr_arrow = Gtk.Label(label="")
+    hdr_arrow.set_size_request(24, -1)
+    sg_arrow.add_widget(hdr_arrow)
+
+    hdr_new = Gtk.Label(label="新 (目标 TTF 字体)")
+    hdr_new.set_xalign(0.0)
+    hdr_new.get_style_context().add_class("cn-col-hdr")
+
+    hdr_rm = Gtk.Label(label="")
+    hdr_rm.set_size_request(34, -1)
+    sg_rm.add_widget(hdr_rm)
+
+    hdr_row.pack_start(hdr_orig, False, False, 0)
+    hdr_row.pack_start(hdr_arrow, False, False, 0)
+    hdr_row.pack_start(hdr_new, True, True, 0)
+    hdr_row.pack_end(hdr_rm, False, False, 0)
+    root.pack_start(hdr_row, False, False, 0)
+
+    # 3. Scrollable dynamic rows list
+    scroll = Gtk.ScrolledWindow()
+    scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+    scroll.set_min_content_height(225)
+    scroll.get_style_context().add_class("cn-slot-scroll")
+
+    rows_vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=7)
+    rows_vbox.set_margin_start(8)
+    rows_vbox.set_margin_end(8)
+    rows_vbox.set_margin_top(8)
+    rows_vbox.set_margin_bottom(8)
+    scroll.add(rows_vbox)
+    root.pack_start(scroll, True, True, 0)
+
+    # 4. "+ New" button (bottom-left of row list)
+    new_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    new_row_btn = Gtk.Button(label="+ New")
+    new_row_btn.get_style_context().add_class("cn-new-btn")
+    new_bar.pack_start(new_row_btn, False, False, 0)
+    root.pack_start(new_bar, False, False, 0)
+
+    sep = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
+    root.pack_start(sep, False, False, 2)
+
+    # 5. Footer: status bar + notice + 取消 / 确定
+    footer_status = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    status_lbl = Gtk.Label(label="")
+    status_lbl.set_xalign(0.0)
+    status_lbl.get_style_context().add_class("cn-status")
+    notice_lbl = Gtk.Label(label="")
+    notice_lbl.set_xalign(1.0)
+    notice_lbl.get_style_context().add_class("cn-info")
+    footer_status.pack_start(status_lbl, True, True, 0)
+    footer_status.pack_end(notice_lbl, False, False, 0)
+    root.pack_start(footer_status, False, False, 0)
+
+    btn_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    cancel_btn = Gtk.Button(label="取消")
+    ok_btn = Gtk.Button(label="确定")
+    ok_btn.get_style_context().add_class("suggested-action")
+    btn_bar.pack_end(ok_btn, False, False, 0)
+    btn_bar.pack_end(cancel_btn, False, False, 0)
+    root.pack_end(btn_bar, False, False, 0)
+
+    def set_notice(msg: str):
+        notice_lbl.set_text(msg or "")
+
+    def refresh_controls():
+        status_lbl.set_text(draft.status_summary())
+        if len(draft.rows) >= len(draft.oa_slots):
+            new_row_btn.set_label(f"+ New ({len(draft.rows)}/{len(draft.oa_slots)})")
+            new_row_btn.set_sensitive(False)
+        elif not draft.font_pool:
+            new_row_btn.set_label("+ New")
+            new_row_btn.set_sensitive(False)
+        else:
+            new_row_btn.set_label("+ New")
+            new_row_btn.set_sensitive(True)
+
+    def populate_new_combo(cb, selected_key: str):
+        cb.remove_all()
+        for meta in draft.font_pool:
+            cb.append(meta["key"], draft.row_font_label(meta))
+        if selected_key and draft.get_meta(selected_key) is not None:
+            cb.set_active_id(selected_key)
+        elif draft.font_pool:
+            cb.set_active(0)
+
+    def rebuild_rows(scroll_to_bottom: bool = False):
+        suppress["active"] = True
+        try:
+            for child in list(rows_vbox.get_children()):
+                rows_vbox.remove(child)
+            row_widgets.clear()
+
+            if not draft.rows:
+                empty_lbl = Gtk.Label(label="暂无原生槽位映射 — 点击下方「+ New」添加一行")
+                empty_lbl.set_xalign(0.5)
+                empty_lbl.set_margin_top(28)
+                empty_lbl.set_margin_bottom(28)
+                empty_lbl.get_style_context().add_class("cn-empty")
+                rows_vbox.pack_start(empty_lbl, False, False, 0)
+            else:
+                for idx, pair in enumerate(draft.rows):
+                    cur_slot, cur_font = pair[0], pair[1]
+                    rbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+
+                    orig_cb = Gtk.ComboBoxText()
+                    orig_cb.set_size_request(185, -1)
+                    for s in draft.oa_slots:
+                        orig_cb.append(s, s)
+                    orig_cb.set_active_id(cur_slot)
+                    sg_orig.add_widget(orig_cb)
+
+                    arrow_lbl = Gtk.Label(label="→")
+                    arrow_lbl.set_size_request(24, -1)
+                    arrow_lbl.get_style_context().add_class("cn-arrow")
+                    sg_arrow.add_widget(arrow_lbl)
+
+                    new_cb = Gtk.ComboBoxText()
+                    new_cb.set_hexpand(True)
+                    populate_new_combo(new_cb, cur_font)
+
+                    rm_btn = Gtk.Button(label="×")
+                    rm_btn.set_tooltip_text("移除此槽位映射")
+                    rm_btn.set_size_request(34, -1)
+                    rm_btn.get_style_context().add_class("cn-remove-btn")
+                    sg_rm.add_widget(rm_btn)
+
+                    def make_on_orig_changed(row_i):
+                        def _cb(combo):
+                            if suppress["active"]:
+                                return
+                            picked = combo.get_active_id()
+                            if not picked:
+                                return
+                            changed, swapped_j, old_s, new_s = draft.change_row_slot(row_i, picked)
+                            if not changed:
+                                return
+                            if swapped_j is not None and swapped_j < len(row_widgets):
+                                suppress["active"] = True
+                                try:
+                                    row_widgets[swapped_j][0].set_active_id(old_s)
+                                finally:
+                                    suppress["active"] = False
+                                set_notice(f"已交换槽位: {old_s} ↔ {new_s}")
+                            else:
+                                set_notice("")
+                            refresh_controls()
+                        return _cb
+
+                    def make_on_new_changed(row_i):
+                        def _cb(combo):
+                            if suppress["active"]:
+                                return
+                            picked = combo.get_active_id()
+                            if picked:
+                                draft.change_row_font(row_i, picked)
+                        return _cb
+
+                    def make_on_remove(row_i):
+                        def _cb(_btn):
+                            removed = draft.remove_row(row_i)
+                            if removed:
+                                set_notice(f"已移除槽位: {removed[0]}")
+                            rebuild_rows()
+                        return _cb
+
+                    orig_cb.connect("changed", make_on_orig_changed(idx))
+                    new_cb.connect("changed", make_on_new_changed(idx))
+                    rm_btn.connect("clicked", make_on_remove(idx))
+
+                    rbox.pack_start(orig_cb, False, False, 0)
+                    rbox.pack_start(arrow_lbl, False, False, 0)
+                    rbox.pack_start(new_cb, True, True, 0)
+                    rbox.pack_end(rm_btn, False, False, 0)
+                    rows_vbox.pack_start(rbox, False, False, 0)
+                    row_widgets.append((orig_cb, new_cb))
+
+            rows_vbox.show_all()
+            refresh_controls()
+        finally:
+            suppress["active"] = False
+
+        if scroll_to_bottom:
+            def _scroll_end():
+                if not alive["open"]:
+                    return False
+                adj = scroll.get_vadjustment()
+                if adj is not None:
+                    adj.set_value(max(0.0, adj.get_upper() - adj.get_page_size()))
+                return False
+            GLib.idle_add(_scroll_end)
+
+    def on_add_ttf(_btn):
+        fchooser = Gtk.FileChooserDialog(
+            title="选择字体文件 (.ttf / .otf / .ttc)",
+            parent=dlg,
+            action=Gtk.FileChooserAction.OPEN,
+        )
+        fchooser.add_buttons(
+            Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL,
+            Gtk.STOCK_OPEN, Gtk.ResponseType.OK,
+        )
+        fchooser.set_current_folder(default_font_dir())
+        flt = Gtk.FileFilter()
+        flt.set_name("TrueType / OpenType Fonts (*.ttf, *.otf, *.ttc)")
+        for pat in ("*.ttf", "*.TTF", "*.otf", "*.OTF", "*.ttc", "*.TTC"):
+            flt.add_pattern(pat)
+        fchooser.add_filter(flt)
+        flt_all = Gtk.FileFilter()
+        flt_all.set_name("All Files")
+        flt_all.add_pattern("*")
+        fchooser.add_filter(flt_all)
+
+        resp = fchooser.run()
+        chosen = fchooser.get_filename() if resp == Gtk.ResponseType.OK else None
+        fchooser.destroy()
+
+        if chosen and os.path.isfile(chosen):
+            added, fkey, meta = draft.add_font_file(chosen)
+            if not added:
+                set_notice(f"已存在: {fkey}")
+                return
+            # Refresh every row's 新 dropdown in place while preserving selection
+            suppress["active"] = True
+            try:
+                for row_i, (_orig_cb, new_cb) in enumerate(row_widgets):
+                    cur_fk = draft.rows[row_i][1] if row_i < len(draft.rows) else ""
+                    populate_new_combo(new_cb, cur_fk)
+            finally:
+                suppress["active"] = False
+            tag = " [仅矢量]" if (draft.native_ready and not meta.get("eligible", True)) else ""
+            set_notice(f"已添加: {fkey}{tag}")
+            refresh_controls()
+
+    def on_new_row(_btn):
+        added = draft.add_row()
+        if added is None:
+            return
+        _idx, slot, fkey = added
+        set_notice(f"已新增映射: {slot} → {fkey}")
+        rebuild_rows(scroll_to_bottom=True)
+
+    def do_cancel(*_args):
+        alive["open"] = False
+        outcome["ok"] = False
+        dlg.destroy()
+        Gtk.main_quit()
+
+    def do_confirm(*_args):
+        alive["open"] = False
+        outcome["ok"] = True
+        dlg.destroy()
+        Gtk.main_quit()
+
+    def on_key_press(_w, ev):
+        if ev.keyval == Gdk.KEY_Escape:
+            do_cancel()
+            return True
+        if (ev.state & Gdk.ModifierType.CONTROL_MASK) and ev.keyval in (
+            Gdk.KEY_Return, Gdk.KEY_KP_Enter
+        ):
+            do_confirm()
+            return True
+        return False
+
+    add_ttf_btn.connect("clicked", on_add_ttf)
+    new_row_btn.connect("clicked", on_new_row)
+    cancel_btn.connect("clicked", do_cancel)
+    ok_btn.connect("clicked", do_confirm)
+    dlg.connect("delete-event", lambda *_: (do_cancel(), True)[1])
+    dlg.connect("key-press-event", on_key_press)
+
+    rebuild_rows()
+    dlg.show_all()
+
+    if auto_submit_ms is not None and standalone:
+        def _auto_ok():
+            ok_btn.clicked()
+            return False
+        GLib.timeout_add(max(100, int(auto_submit_ms)), _auto_ok)
+
+    Gtk.main()
+    if outcome["ok"]:
+        return (True, draft)
+    return (False, None)
+
+
+def run_gtk_gui(cfg: dict, auto_submit_ms=None, test_text=None):
+    Gtk, Gdk, GLib = _gtk_init_and_theme()
+
+    mode = cfg["mode"]
+    if mode == "slots":
+        state = FontSlotState.from_config(cfg)
+        confirmed, updated = open_gtk_slot_dialog(
+            Gtk, Gdk, GLib, None, state, standalone=True, auto_submit_ms=auto_submit_ms
+        )
+        if not confirmed or updated is None:
+            return {"ok": False}
+        return {
+            "ok": True,
+            "action": "apply_fonts_only",
+            "registerFonts": list(updated.new_fonts),
+            "slotAssignments": updated.full_slot_assignments(),
+        }
+
+    action = cfg["action"]
+    is_edit = (action == "edit")
+    title = "编辑 CNote" if is_edit else "放置 CNote"
+
+    result_holder = {"result": None}
+    slot_state = FontSlotState.from_config(cfg) if mode == "v2" else None
+    mappings_dirty = {"value": False}
 
     win = Gtk.Window(title=title)
     win.get_style_context().add_class("cn-dialog")
@@ -588,19 +1517,23 @@ def run_gtk_gui(cfg: dict, auto_submit_ms=None, test_text=None):
     widgets = {}
 
     if mode == "v2":
-        # Font dropdown + "注册 .ttf..." button
         grid.attach(make_lbl("外部字体:"), 0, row, 1, 1)
         font_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         font_cb = Gtk.ComboBoxText()
-        font_list = list(cfg["fonts"])
-        active_fi = 0
-        font_labels = cfg.get("fontLabels", {})
-        for idx, fk in enumerate(font_list):
-            font_cb.append(fk, font_labels.get(fk, fk))
-            if fk == cfg["font"]:
-                active_fi = idx
-        font_cb.set_active(active_fi)
         font_cb.set_hexpand(True)
+
+        def refresh_main_font_combo(selected_key: str, use_live: bool = False):
+            font_cb.remove_all()
+            keys = slot_state.font_keys()
+            active_idx = 0
+            for idx, fk in enumerate(keys):
+                font_cb.append(fk, slot_state.main_dropdown_label(fk, use_live=use_live))
+                if fk == selected_key:
+                    active_idx = idx
+            if keys:
+                font_cb.set_active(active_idx)
+
+        refresh_main_font_combo(cfg["font"], use_live=False)
         reg_btn = Gtk.Button(label="注册 .ttf...")
         font_box.pack_start(font_cb, True, True, 0)
         font_box.pack_end(reg_btn, False, False, 0)
@@ -622,7 +1555,6 @@ def run_gtk_gui(cfg: dict, auto_submit_ms=None, test_text=None):
         widgets["color"] = color_cb
         row += 1
     else:
-        # v1 Mode & Native Font Style
         grid.attach(make_lbl("渲染模式:"), 0, row, 1, 1)
         mode_cb = make_combo(V1_MODE_ITEMS, cfg["renderMode"])
         mode_cb.set_hexpand(True)
@@ -636,7 +1568,6 @@ def run_gtk_gui(cfg: dict, auto_submit_ms=None, test_text=None):
         widgets["fontStyle"] = fs_cb
         row += 1
 
-        # v1 Bitmap LPP
         grid.attach(make_lbl("点阵图层:"), 0, row, 1, 1)
         lpp_items = list(V1_LPP_ITEMS)
         if cfg["lpp"] not in [x[0] for x in lpp_items]:
@@ -696,37 +1627,19 @@ def run_gtk_gui(cfg: dict, auto_submit_ms=None, test_text=None):
     err_lbl.get_style_context().add_class("cn-error")
     root_box.pack_start(err_lbl, False, False, 0)
 
-    # Register .ttf handler for v2
+    # Register .ttf... -> open modal Unified Font & Slot Mapping sub-dialog
     if mode == "v2":
         def on_register_ttf(_btn):
-            dlg = Gtk.FileChooserDialog(
-                title="选择外部中文字体文件 (.ttf / .otf / .ttc)",
-                parent=win,
-                action=Gtk.FileChooserAction.OPEN,
+            nonlocal slot_state
+            cur_sel = font_cb.get_active_id() or cfg["font"]
+            confirmed, updated = open_gtk_slot_dialog(
+                Gtk, Gdk, GLib, win, slot_state, standalone=False
             )
-            dlg.add_buttons(
-                Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL,
-                Gtk.STOCK_OPEN, Gtk.ResponseType.OK,
-            )
-            dlg.set_current_folder(default_font_dir())
-            flt = Gtk.FileFilter()
-            flt.set_name("TrueType / OpenType Fonts (*.ttf, *.otf, *.ttc)")
-            for pat in ("*.ttf", "*.TTF", "*.otf", "*.OTF", "*.ttc", "*.TTC"):
-                flt.add_pattern(pat)
-            dlg.add_filter(flt)
-            flt_all = Gtk.FileFilter()
-            flt_all.set_name("All Files")
-            flt_all.add_pattern("*")
-            dlg.add_filter(flt_all)
-            resp = dlg.run()
-            chosen = dlg.get_filename() if resp == Gtk.ResponseType.OK else None
-            dlg.destroy()
-            if chosen and os.path.isfile(chosen):
-                fkey = sanitize_font_key(chosen, font_list)
-                font_list.append(fkey)
-                registered_fonts[fkey] = (fkey, chosen, 0)
-                font_cb.append(fkey, f"{fkey}  [New / Auto-Slot or Overlay]")
-                font_cb.set_active_id(fkey)
+            if confirmed and updated is not None:
+                slot_state = updated
+                mappings_dirty["value"] = True
+                target_key = updated.last_added_key or cur_sel
+                refresh_main_font_combo(target_key, use_live=True)
                 err_lbl.set_text("")
 
         reg_btn.connect("clicked", on_register_ttf)
@@ -742,7 +1655,16 @@ def run_gtk_gui(cfg: dict, auto_submit_ms=None, test_text=None):
     root_box.pack_end(btn_box, False, False, 0)
 
     def do_cancel(*_args):
-        result_holder["result"] = {"ok": False}
+        if mode == "v2" and mappings_dirty["value"] and slot_state is not None:
+            result_holder["result"] = {
+                "ok": True,
+                "action": "apply_fonts_only",
+                "registerFonts": list(slot_state.new_fonts),
+                "slotAssignments": slot_state.full_slot_assignments(),
+            }
+        else:
+            result_holder["result"] = {"ok": False}
+        win.destroy()
         Gtk.main_quit()
 
     def do_submit(*_args):
@@ -774,7 +1696,11 @@ def run_gtk_gui(cfg: dict, auto_submit_ms=None, test_text=None):
                 "style": widgets["style"].get_active_id() or "stroke",
                 "color": widgets["color"].get_active_id() or "white",
                 "fallback": clean_fb,
-                "registerFont": registered_fonts.get(sel_font),
+                "registerFont": slot_state.register_font_for_key(sel_font),
+                "registerFonts": list(slot_state.new_fonts) if slot_state.new_fonts else None,
+                "slotAssignments": (
+                    slot_state.full_slot_assignments() if mappings_dirty["value"] else None
+                ),
             })
         else:
             res.update({
@@ -783,6 +1709,7 @@ def run_gtk_gui(cfg: dict, auto_submit_ms=None, test_text=None):
                 "lpp": widgets["lpp"].get_active_id() or "text/drawing2",
             })
         result_holder["result"] = res
+        win.destroy()
         Gtk.main_quit()
 
     def on_key_press(_w, ev):
@@ -825,27 +1752,7 @@ def run_gtk_gui(cfg: dict, auto_submit_ms=None, test_text=None):
 # Backend 2: Tkinter (Fallback — bundled in Cadence IC25.1/IC26.1 Python)
 # ---------------------------------------------------------------------------
 
-def run_tk_gui(cfg: dict, auto_submit_ms=None, test_text=None):
-    import tkinter as tk
-    from tkinter import filedialog, ttk
-
-    mode = cfg["mode"]
-    action = cfg["action"]
-    is_edit = (action == "edit")
-    title = (
-        ("CN Note v2 — 编辑中文注释" if is_edit else "CN Note v2 — 放置中文注释")
-        if mode == "v2"
-        else ("CN Note — 编辑中文注释" if is_edit else "CN Note — 放置中文注释")
-    )
-
-    result_holder = {"result": None}
-    registered_fonts = {}
-
-    root = tk.Tk()
-    root.title(title)
-    root.geometry("630x545" if mode == "v2" else "620x510")
-    root.minsize(520, 440)
-
+def _tk_setup_dark_style(ttk, root):
     bg_main = "#2b2d30"
     bg_input = "#1e1f22"
     fg_main = "#e8eaed"
@@ -859,9 +1766,15 @@ def run_tk_gui(cfg: dict, auto_submit_ms=None, test_text=None):
     except Exception:
         pass
     style.configure("TFrame", background=bg_main)
+    style.configure("SlotList.TFrame", background="#222427")
     style.configure("TLabel", background=bg_main, foreground=fg_main, font=("Sarasa UI SC", 10))
     style.configure("Dim.TLabel", background=bg_main, foreground="#888c94", font=("Sarasa UI SC", 10))
     style.configure("Muted.TLabel", background=bg_main, foreground=fg_muted, font=("Sarasa UI SC", 9))
+    style.configure("Subtitle.TLabel", background=bg_main, foreground="#c5c9d1", font=("Sarasa UI SC", 10, "bold"))
+    style.configure("ColHdr.TLabel", background=bg_main, foreground="#aeb4be", font=("Sarasa UI SC", 9, "bold"))
+    style.configure("Arrow.TLabel", background="#222427", foreground="#9aa0a6", font=("Sarasa UI SC", 11, "bold"))
+    style.configure("Empty.TLabel", background="#222427", foreground="#888c94", font=("Sarasa UI SC", 10))
+    style.configure("Info.TLabel", background=bg_main, foreground="#7cc4fa", font=("Sarasa UI SC", 9))
     style.configure("Err.TLabel", background=bg_main, foreground=fg_err, font=("Sarasa UI SC", 10, "bold"))
     style.configure(
         "TButton",
@@ -877,6 +1790,36 @@ def run_tk_gui(cfg: dict, auto_submit_ms=None, test_text=None):
         "TButton",
         background=[("disabled", "#303236"), ("active", "#4b4f52"), ("pressed", "#2e3033")],
         foreground=[("disabled", "#888c94"), ("active", "#ffffff")],
+    )
+    style.configure(
+        "NewRow.TButton",
+        background="#323a45",
+        foreground="#f1f3f4",
+        bordercolor="#4c6482",
+        lightcolor="#323a45",
+        darkcolor="#323a45",
+        font=("Sarasa UI SC", 10),
+        padding=(12, 4),
+    )
+    style.map(
+        "NewRow.TButton",
+        background=[("disabled", "#2d2f33"), ("active", "#3b4757"), ("pressed", "#2a3340")],
+        foreground=[("disabled", "#888c94"), ("active", "#ffffff")],
+    )
+    style.configure(
+        "Remove.TButton",
+        background="#383a3e",
+        foreground="#f1f3f4",
+        bordercolor="#52555a",
+        lightcolor="#383a3e",
+        darkcolor="#383a3e",
+        font=("Sarasa UI SC", 10),
+        padding=(6, 2),
+    )
+    style.map(
+        "Remove.TButton",
+        background=[("active", "#5c2b2e"), ("pressed", "#4a2224")],
+        foreground=[("active", "#ffd6d6")],
     )
     style.configure(
         "Accent.TButton",
@@ -936,6 +1879,352 @@ def run_tk_gui(cfg: dict, auto_submit_ms=None, test_text=None):
     root.option_add("*TCombobox*Listbox.selectBackground", "#2b79d7")
     root.option_add("*TCombobox*Listbox.selectForeground", "#ffffff")
     root.option_add("*TCombobox*Listbox.font", ("Sarasa UI SC", 10))
+    return bg_main, bg_input
+
+
+def open_tk_slot_dialog(
+    tk,
+    ttk,
+    filedialog,
+    parent_root,
+    state: FontSlotState,
+    standalone: bool = False,
+    auto_submit_ms=None,
+):
+    """
+    Tkinter equivalent of the unified Font / TTF Slot Mapping dialog.
+    Returns (confirmed: bool, updated_state: FontSlotState | None).
+    """
+    draft = state.clone()
+    outcome = {"ok": False}
+    alive = {"open": True}
+    suppress = {"active": False}
+    row_controls = []  # list of (orig_var, new_var, new_cb, lbl_to_key_ref)
+
+    if standalone:
+        dlg = parent_root
+    else:
+        dlg = tk.Toplevel(parent_root)
+        dlg.configure(bg="#2b2d30")
+        dlg.transient(parent_root)
+        dlg.grab_set()
+
+    dlg.title("CNote - 字体与映射管理")
+    dlg.geometry("650x495")
+    dlg.minsize(560, 410)
+
+    outer = ttk.Frame(dlg, padding=14)
+    outer.pack(fill="both", expand=True)
+
+    # 1. Top bar
+    top_bar = ttk.Frame(outer)
+    top_bar.pack(side="top", fill="x", pady=(0, 8))
+    ttk.Label(
+        top_bar,
+        text="Cadence 原生字体槽位映射 (最多 8 个)",
+        style="Subtitle.TLabel",
+    ).pack(side="left")
+
+    # 2. Column headers
+    hdr_bar = ttk.Frame(outer)
+    hdr_bar.pack(side="top", fill="x", padx=(8, 22), pady=(0, 4))
+    hdr_bar.columnconfigure(0, minsize=185)
+    hdr_bar.columnconfigure(1, minsize=28)
+    hdr_bar.columnconfigure(2, weight=1)
+    hdr_bar.columnconfigure(3, minsize=38)
+    ttk.Label(hdr_bar, text="原 (Cadence 原生槽位)", style="ColHdr.TLabel").grid(row=0, column=0, sticky="w")
+    ttk.Label(hdr_bar, text="新 (目标 TTF 字体)", style="ColHdr.TLabel").grid(row=0, column=2, sticky="w")
+
+    # Pack bottom chrome BEFORE expanding list_wrap so buttons are never clipped
+    btn_bar = ttk.Frame(outer)
+    btn_bar.pack(side="bottom", fill="x")
+
+    status_bar = ttk.Frame(outer)
+    status_bar.pack(side="bottom", fill="x", pady=(0, 8))
+    status_var = tk.StringVar(value="")
+    notice_var = tk.StringVar(value="")
+    ttk.Label(status_bar, textvariable=status_var, style="Muted.TLabel").pack(side="left")
+    ttk.Label(status_bar, textvariable=notice_var, style="Info.TLabel").pack(side="right")
+
+    ttk.Separator(outer, orient="horizontal").pack(side="bottom", fill="x", pady=(2, 6))
+
+    new_bar = ttk.Frame(outer)
+    new_bar.pack(side="bottom", fill="x", pady=(8, 6))
+    new_row_btn = ttk.Button(new_bar, text="+ New", style="NewRow.TButton")
+    new_row_btn.pack(side="left")
+
+    # 3. Scrollable row container (fills remaining vertical space cleanly)
+    list_wrap = tk.Frame(outer, bg="#222427", highlightbackground="#44474c", highlightthickness=1)
+    list_wrap.pack(side="top", fill="both", expand=True)
+
+    canvas = tk.Canvas(list_wrap, bg="#222427", highlightthickness=0, bd=0, height=220)
+    vscroll = ttk.Scrollbar(list_wrap, orient="vertical", command=canvas.yview)
+    canvas.configure(yscrollcommand=vscroll.set)
+    vscroll.pack(side="right", fill="y")
+    canvas.pack(side="left", fill="both", expand=True)
+
+    inner = ttk.Frame(canvas, style="SlotList.TFrame", padding=8)
+    inner_win = canvas.create_window((0, 0), window=inner, anchor="nw")
+
+    def _on_inner_cfg(_ev=None):
+        canvas.configure(scrollregion=canvas.bbox("all"))
+
+    def _on_canvas_cfg(ev):
+        canvas.itemconfigure(inner_win, width=ev.width)
+
+    inner.bind("<Configure>", _on_inner_cfg)
+    canvas.bind("<Configure>", _on_canvas_cfg)
+
+    def _on_wheel(ev):
+        if getattr(ev, "num", None) == 4:
+            canvas.yview_scroll(-2, "units")
+        elif getattr(ev, "num", None) == 5:
+            canvas.yview_scroll(2, "units")
+        elif getattr(ev, "delta", 0):
+            canvas.yview_scroll(int(-1 * (ev.delta / 120)), "units")
+
+    canvas.bind("<Button-4>", _on_wheel)
+    canvas.bind("<Button-5>", _on_wheel)
+    canvas.bind("<MouseWheel>", _on_wheel)
+
+    def build_font_display_maps():
+        vals = []
+        k2l = {}
+        l2k = {}
+        for m in draft.font_pool:
+            fk = m["key"]
+            disp = draft.row_font_label(m)
+            if disp in l2k:
+                disp = f"{disp} ({fk})"
+            k2l[fk] = disp
+            l2k[disp] = fk
+            vals.append(disp)
+        return vals, k2l, l2k
+
+    def refresh_controls():
+        status_var.set(draft.status_summary())
+        if len(draft.rows) >= len(draft.oa_slots):
+            new_row_btn.configure(text=f"+ New ({len(draft.rows)}/{len(draft.oa_slots)})", state="disabled")
+        elif not draft.font_pool:
+            new_row_btn.configure(text="+ New", state="disabled")
+        else:
+            new_row_btn.configure(text="+ New", state="normal")
+
+    def rebuild_rows(scroll_to_bottom: bool = False):
+        suppress["active"] = True
+        try:
+            for child in list(inner.winfo_children()):
+                child.destroy()
+            row_controls.clear()
+
+            inner.columnconfigure(0, minsize=185)
+            inner.columnconfigure(1, minsize=28)
+            inner.columnconfigure(2, weight=1)
+            inner.columnconfigure(3, minsize=38)
+
+            if not draft.rows:
+                ttk.Label(
+                    inner,
+                    text="暂无原生槽位映射 — 点击下方「+ New」添加一行",
+                    style="Empty.TLabel",
+                ).grid(row=0, column=0, columnspan=4, pady=32)
+            else:
+                disp_vals, k2l, l2k = build_font_display_maps()
+                for idx, pair in enumerate(draft.rows):
+                    cur_slot, cur_font = pair[0], pair[1]
+                    orig_var = tk.StringVar(value=cur_slot)
+                    orig_cb = ttk.Combobox(
+                        inner,
+                        textvariable=orig_var,
+                        values=list(draft.oa_slots),
+                        state="readonly",
+                        width=20,
+                    )
+                    orig_cb.grid(row=idx, column=0, sticky="ew", pady=3)
+
+                    ttk.Label(inner, text="→", style="Arrow.TLabel", anchor="center").grid(
+                        row=idx, column=1, sticky="ew", padx=4, pady=3
+                    )
+
+                    new_var = tk.StringVar(
+                        value=k2l.get(cur_font, disp_vals[0] if disp_vals else "")
+                    )
+                    new_cb = ttk.Combobox(
+                        inner,
+                        textvariable=new_var,
+                        values=list(disp_vals),
+                        state="readonly",
+                    )
+                    new_cb.grid(row=idx, column=2, sticky="ew", pady=3)
+
+                    l2k_box = {"map": dict(l2k)}
+
+                    def make_orig_cb(row_i, ovar):
+                        def _cb(_ev=None):
+                            if suppress["active"]:
+                                return
+                            picked = ovar.get()
+                            changed, swapped_j, old_s, new_s = draft.change_row_slot(row_i, picked)
+                            if not changed:
+                                return
+                            if swapped_j is not None and swapped_j < len(row_controls):
+                                suppress["active"] = True
+                                try:
+                                    row_controls[swapped_j][0].set(old_s)
+                                finally:
+                                    suppress["active"] = False
+                                notice_var.set(f"已交换槽位: {old_s} ↔ {new_s}")
+                            else:
+                                notice_var.set("")
+                            refresh_controls()
+                        return _cb
+
+                    def make_new_cb(row_i, nvar, mbox):
+                        def _cb(_ev=None):
+                            if suppress["active"]:
+                                return
+                            fk = mbox["map"].get(nvar.get())
+                            if fk:
+                                draft.change_row_font(row_i, fk)
+                        return _cb
+
+                    def make_rm_cb(row_i):
+                        def _cb():
+                            removed = draft.remove_row(row_i)
+                            if removed:
+                                notice_var.set(f"已移除槽位: {removed[0]}")
+                            rebuild_rows()
+                        return _cb
+
+                    orig_cb.bind("<<ComboboxSelected>>", make_orig_cb(idx, orig_var))
+                    new_cb.bind("<<ComboboxSelected>>", make_new_cb(idx, new_var, l2k_box))
+
+                    rm_btn = ttk.Button(
+                        inner,
+                        text="×",
+                        width=3,
+                        style="Remove.TButton",
+                        command=make_rm_cb(idx),
+                    )
+                    rm_btn.grid(row=idx, column=3, sticky="e", padx=(6, 0), pady=3)
+                    row_controls.append((orig_var, new_var, new_cb, l2k_box))
+
+            refresh_controls()
+            dlg.update_idletasks()
+            canvas.configure(scrollregion=canvas.bbox("all"))
+            if scroll_to_bottom:
+                canvas.yview_moveto(1.0)
+        finally:
+            suppress["active"] = False
+
+    def on_add_ttf():
+        chosen = filedialog.askopenfilename(
+            parent=dlg,
+            title="选择字体文件 (.ttf / .otf / .ttc)",
+            initialdir=default_font_dir(),
+            filetypes=[
+                ("TrueType / OpenType Fonts", "*.ttf *.TTF *.otf *.OTF *.ttc *.TTC"),
+                ("All Files", "*.*"),
+            ],
+        )
+        if chosen and os.path.isfile(chosen):
+            added, fkey, meta = draft.add_font_file(chosen)
+            if not added:
+                notice_var.set(f"已存在: {fkey}")
+                return
+            disp_vals, k2l, l2k = build_font_display_maps()
+            suppress["active"] = True
+            try:
+                for row_i, (_ovar, nvar, ncb, mbox) in enumerate(row_controls):
+                    cur_fk = draft.rows[row_i][1] if row_i < len(draft.rows) else ""
+                    mbox["map"] = dict(l2k)
+                    ncb["values"] = list(disp_vals)
+                    if cur_fk in k2l:
+                        nvar.set(k2l[cur_fk])
+            finally:
+                suppress["active"] = False
+            tag = " [仅矢量]" if (draft.native_ready and not meta.get("eligible", True)) else ""
+            notice_var.set(f"已添加: {fkey}{tag}")
+            refresh_controls()
+
+    def on_new_row():
+        added = draft.add_row()
+        if added is None:
+            return
+        _idx, slot, fkey = added
+        notice_var.set(f"已新增映射: {slot} → {fkey}")
+        rebuild_rows(scroll_to_bottom=True)
+
+    def do_cancel(_ev=None):
+        outcome["ok"] = False
+        dlg.destroy()
+        return "break"
+
+    def do_confirm(_ev=None):
+        outcome["ok"] = True
+        dlg.destroy()
+        return "break"
+
+    ttk.Button(top_bar, text="添加 ttf", command=on_add_ttf).pack(side="right")
+    new_row_btn.configure(command=on_new_row)
+
+    ok_btn = ttk.Button(btn_bar, text="确定", style="Accent.TButton", command=do_confirm)
+    ok_btn.pack(side="right")
+    ttk.Button(btn_bar, text="取消", command=do_cancel).pack(side="right", padx=(0, 8))
+
+    dlg.protocol("WM_DELETE_WINDOW", do_cancel)
+    dlg.bind("<Escape>", do_cancel)
+    dlg.bind("<Control-Return>", do_confirm)
+    dlg.bind("<Control-KP_Enter>", do_confirm)
+
+    rebuild_rows()
+
+    if auto_submit_ms is not None and standalone:
+        dlg.after(max(100, int(auto_submit_ms)), do_confirm)
+
+    if standalone:
+        dlg.mainloop()
+    else:
+        parent_root.wait_window(dlg)
+
+    if outcome["ok"]:
+        return (True, draft)
+    return (False, None)
+
+
+def run_tk_gui(cfg: dict, auto_submit_ms=None, test_text=None):
+    import tkinter as tk
+    from tkinter import filedialog, ttk
+
+    mode = cfg["mode"]
+    root = tk.Tk()
+    _bg_main, bg_input = _tk_setup_dark_style(ttk, root)
+
+    if mode == "slots":
+        state = FontSlotState.from_config(cfg)
+        confirmed, updated = open_tk_slot_dialog(
+            tk, ttk, filedialog, root, state, standalone=True, auto_submit_ms=auto_submit_ms
+        )
+        if not confirmed or updated is None:
+            return {"ok": False}
+        return {
+            "ok": True,
+            "action": "apply_fonts_only",
+            "registerFonts": list(updated.new_fonts),
+            "slotAssignments": updated.full_slot_assignments(),
+        }
+
+    action = cfg["action"]
+    is_edit = (action == "edit")
+    title = "编辑 CNote" if is_edit else "放置 CNote"
+
+    result_holder = {"result": None}
+    slot_state = FontSlotState.from_config(cfg) if mode == "v2" else None
+    mappings_dirty = {"value": False}
+
+    root.title(title)
+    root.geometry("630x545" if mode == "v2" else "620x510")
+    root.minsize(520, 440)
 
     outer = ttk.Frame(root, padding=12)
     outer.pack(fill="both", expand=True)
@@ -1001,44 +2290,43 @@ def run_tk_gui(cfg: dict, auto_submit_ms=None, test_text=None):
 
     if mode == "v2":
         ttk.Label(grid, text="外部字体:").grid(row=row, column=0, sticky="e", padx=(0, 6), pady=4)
-        font_list = list(cfg["fonts"])
-        font_labels_cfg = cfg.get("fontLabels", {})
-        font_key_to_lbl = {}
+        font_var = tk.StringVar(value="")
         font_lbl_to_key = {}
-        font_display_vals = []
-        for fk in font_list:
-            disp = font_labels_cfg.get(fk, fk)
-            if disp in font_lbl_to_key:
-                disp = f"{disp} ({fk})"
-            font_key_to_lbl[fk] = disp
-            font_lbl_to_key[disp] = fk
-            font_display_vals.append(disp)
-        font_var = tk.StringVar(value=font_key_to_lbl.get(cfg["font"], cfg["font"]))
         font_sub = ttk.Frame(grid)
         font_sub.grid(row=row, column=1, columnspan=3, sticky="ew", pady=4)
-        font_cb = ttk.Combobox(font_sub, textvariable=font_var, values=font_display_vals, state="readonly")
+        font_cb = ttk.Combobox(font_sub, textvariable=font_var, values=[], state="readonly")
         font_cb.pack(side="left", fill="x", expand=True)
 
+        def refresh_main_font_combo(selected_key: str, use_live: bool = False):
+            font_lbl_to_key.clear()
+            key_to_lbl = {}
+            display_vals = []
+            for fk in slot_state.font_keys():
+                disp = slot_state.main_dropdown_label(fk, use_live=use_live)
+                if disp in font_lbl_to_key:
+                    disp = f"{disp} ({fk})"
+                key_to_lbl[fk] = disp
+                font_lbl_to_key[disp] = fk
+                display_vals.append(disp)
+            font_cb["values"] = list(display_vals)
+            if selected_key in key_to_lbl:
+                font_var.set(key_to_lbl[selected_key])
+            elif display_vals:
+                font_var.set(display_vals[0])
+
+        refresh_main_font_combo(cfg["font"], use_live=False)
+
         def on_reg_ttf():
-            chosen = filedialog.askopenfilename(
-                parent=root,
-                title="选择外部中文字体文件 (.ttf / .otf / .ttc)",
-                initialdir=default_font_dir(),
-                filetypes=[
-                    ("TrueType / OpenType Fonts", "*.ttf *.TTF *.otf *.OTF *.ttc *.TTC"),
-                    ("All Files", "*.*"),
-                ],
+            nonlocal slot_state
+            cur_sel = font_lbl_to_key.get(font_var.get(), cfg["font"])
+            confirmed, updated = open_tk_slot_dialog(
+                tk, ttk, filedialog, root, slot_state, standalone=False
             )
-            if chosen and os.path.isfile(chosen):
-                fkey = sanitize_font_key(chosen, font_list)
-                font_list.append(fkey)
-                registered_fonts[fkey] = (fkey, chosen, 0)
-                new_disp = f"{fkey}  [New / Auto-Slot or Overlay]"
-                font_key_to_lbl[fkey] = new_disp
-                font_lbl_to_key[new_disp] = fkey
-                font_display_vals.append(new_disp)
-                font_cb["values"] = list(font_display_vals)
-                font_var.set(new_disp)
+            if confirmed and updated is not None:
+                slot_state = updated
+                mappings_dirty["value"] = True
+                target_key = updated.last_added_key or cur_sel
+                refresh_main_font_combo(target_key, use_live=True)
                 err_var.set("")
 
         ttk.Button(font_sub, text="注册 .ttf...", command=on_reg_ttf).pack(side="right", padx=(6, 0))
@@ -1115,7 +2403,15 @@ def run_tk_gui(cfg: dict, auto_submit_ms=None, test_text=None):
     ttk.Label(outer, textvariable=err_var, style="Err.TLabel").pack(anchor="w", pady=(2, 4))
 
     def do_cancel(_ev=None):
-        result_holder["result"] = {"ok": False}
+        if mode == "v2" and mappings_dirty["value"] and slot_state is not None:
+            result_holder["result"] = {
+                "ok": True,
+                "action": "apply_fonts_only",
+                "registerFonts": list(slot_state.new_fonts),
+                "slotAssignments": slot_state.full_slot_assignments(),
+            }
+        else:
+            result_holder["result"] = {"ok": False}
         root.destroy()
         return "break"
 
@@ -1147,7 +2443,11 @@ def run_tk_gui(cfg: dict, auto_submit_ms=None, test_text=None):
                 "style": st_m.get(st_v.get(), "stroke"),
                 "color": co_m.get(co_v.get(), "white"),
                 "fallback": clean_fb,
-                "registerFont": registered_fonts.get(sel_font),
+                "registerFont": slot_state.register_font_for_key(sel_font),
+                "registerFonts": list(slot_state.new_fonts) if slot_state.new_fonts else None,
+                "slotAssignments": (
+                    slot_state.full_slot_assignments() if mappings_dirty["value"] else None
+                ),
             })
         else:
             rm_v, rm_m = vars_map["renderMode"]
@@ -1193,7 +2493,7 @@ def run_tk_gui(cfg: dict, auto_submit_ms=None, test_text=None):
 
 
 # ---------------------------------------------------------------------------
-# Self-Test (headless unit test for codec & S-expression contract)
+# Self-Test (headless unit test for codec, slot state & S-expression contract)
 # ---------------------------------------------------------------------------
 
 def run_self_test() -> int:
@@ -1209,8 +2509,8 @@ def run_self_test() -> int:
         quoted = skill_quote(esc)
         assert all(32 <= ord(c) <= 126 for c in quoted), f"Non-ASCII in quoted: {quoted!r}"
         assert "\n" not in quoted and "\r" not in quoted
-    # Check v2 + v1 sexp formatting
-    # Gracefully ignore legacy "engine" key in init JSON (global compat layer)
+
+    # Backward compatibility with legacy init JSON
     assert normalize_config("v2", {"engine": "native"})["style"] == "stroke"
     fl_cfg = normalize_config("v2", {
         "fonts": ["sarasa-regular", "my-kaiti"],
@@ -1221,12 +2521,65 @@ def run_self_test() -> int:
         },
     })
     assert fl_cfg["font"] == "my-kaiti"
-    assert fl_cfg["fontLabels"]["sarasa-regular"] == "sarasa-regular  [Native: stick]"
-    assert fl_cfg["fontLabels"]["my-kaiti"] == "my-kaiti  [Vector Overlay]"
+    assert fl_cfg["nativeReady"] is True
+    legacy_st = FontSlotState.from_config(fl_cfg)
+    assert legacy_st.rows == [["stick", "sarasa-regular"]]
+    assert legacy_st.main_dropdown_label("sarasa-regular", use_live=True) == "sarasa-regular  [Native: stick]"
+    assert legacy_st.main_dropdown_label("my-kaiti", use_live=True) == "my-kaiti  [Vector Overlay]"
+
+    # Full unified FontSlotState tests
+    rich_cfg = normalize_config("v2", {
+        "oaSlots": DEFAULT_OA_SLOTS,
+        "nativeReady": True,
+        "slots": [["stick", "sarasa-regular"], ["roman", "sarasa-bold"]],
+        "fontMeta": [
+            {"key": "sarasa-regular", "path": "/fonts/Sarasa-Regular.ttf", "ttcIdx": 0, "psName": "Sarasa-UI-SC-Regular", "eligible": True, "slot": "stick"},
+            {"key": "sarasa-bold", "path": "/fonts/Sarasa-Bold.ttf", "ttcIdx": 0, "psName": "Sarasa-UI-SC-Bold", "eligible": True, "slot": "roman"},
+            {"key": "chill-bitmap", "path": "/fonts/ChillBitmap_16px.ttf", "ttcIdx": 0, "psName": "ChillBitmap_16px", "eligible": True, "slot": None},
+            {"key": "custom-unindexed", "path": "/tmp/custom.ttf", "ttcIdx": 0, "psName": "Custom", "eligible": False, "slot": None},
+        ],
+    })
+    st = FontSlotState.from_config(rich_cfg)
+    assert st.rows == [["stick", "sarasa-regular"], ["roman", "sarasa-bold"]]
+    assert st.row_font_label(st.get_meta("chill-bitmap")) == "chill-bitmap"
+    assert st.row_font_label(st.get_meta("custom-unindexed")) == "custom-unindexed  [仅矢量]"
+
+    # Dedup on duplicate path
+    added, key, _meta = st.add_font_file("/fonts/ChillBitmap_16px.ttf", probe_fn=lambda p: ("ChillBitmap_16px", 0, True))
+    assert added is False and key == "chill-bitmap" and len(st.new_fonts) == 0
+
+    # Add brand-new font -> auto-suggested by + New
+    added2, key2, _meta2 = st.add_font_file("/fonts/NewSong.ttf", probe_fn=lambda p: ("NewSong", 0, True))
+    assert added2 is True and key2 == "newsong" and st.last_added_key == "newsong"
+    new_row = st.add_row()
+    assert new_row == (2, "gothic", "newsong")
+
+    # Next + New picks first unmapped eligible font (chill-bitmap)
+    new_row2 = st.add_row()
+    assert new_row2 == (3, "fixed", "chill-bitmap")
+
+    # Duplicate-slot swap: row 0 (stick) -> roman swaps row 1 to stick
+    changed, swapped_j, old_s, new_s = st.change_row_slot(0, "roman")
+    assert changed is True and swapped_j == 1 and old_s == "stick" and new_s == "roman"
+    assert st.rows[0][0] == "roman" and st.rows[1][0] == "stick"
+
+    # Fill up to 8/8 -> cap enforced, then remove_row re-enables
+    while st.can_add_row():
+        st.add_row()
+    assert len(st.rows) == 8 and st.can_add_row() is False
+    removed = st.remove_row(7)
+    assert removed is not None and len(st.rows) == 7 and st.can_add_row() is True
+
+    # Full 8-slot assignment output has unmapped slot as None
+    full_assign = st.full_slot_assignments()
+    assert len(full_assign) == 8
+    assert dict(full_assign)[removed[0]] is None
+
+    # S-expression contracts (pure ASCII, single-line)
     s_v2 = build_result_sexp("v2", {
         "ok": True,
         "text": "中文\n测试",
-        "font": "sarasa-regular",
+        "font": "newsong",
         "style": "stroke",
         "color": "white",
         "height": 0.1,
@@ -1234,9 +2587,32 @@ def run_self_test() -> int:
         "orient": "R0",
         "lineSpacing": 1.25,
         "fallback": DEFAULT_V2_FALLBACK,
-        "registerFont": ("my-font", "/tmp/My Font.ttf", 0),
+        "registerFont": ("newsong", "/fonts/NewSong.ttf", 0),
+        "registerFonts": [("newsong", "/fonts/NewSong.ttf", 0)],
+        "slotAssignments": full_assign,
     })
     assert "\n" not in s_v2 and all(32 <= ord(c) <= 126 for c in s_v2)
+    assert '(registerFonts (("newsong" "/fonts/NewSong.ttf" 0)))' in s_v2
+    assert f'("{removed[0]}" nil)' in s_v2
+
+    s_apply_only = build_result_sexp("v2", {
+        "ok": True,
+        "action": "apply_fonts_only",
+        "registerFonts": [("newsong", "/fonts/NewSong.ttf", 0)],
+        "slotAssignments": full_assign,
+    })
+    assert "\n" not in s_apply_only and all(32 <= ord(c) <= 126 for c in s_apply_only)
+    assert '(action "apply_fonts_only")' in s_apply_only and "(ok t)" in s_apply_only
+
+    s_slots_ok = build_result_sexp("slots", {
+        "ok": True,
+        "action": "apply_fonts_only",
+        "registerFonts": None,
+        "slotAssignments": full_assign,
+    })
+    assert '(action "apply_fonts_only")' in s_slots_ok and "(registerFonts nil)" in s_slots_ok
+    assert build_result_sexp("slots", {"ok": False}) == ""
+
     s_v1 = build_result_sexp("v1", {
         "ok": True,
         "text": "中文\n测试",
@@ -1261,8 +2637,8 @@ def run_self_test() -> int:
 # ---------------------------------------------------------------------------
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="CNFont UTF-8 Chinese GUI Editor")
-    parser.add_argument("--mode", choices=("v1", "v2"), default="v2")
+    parser = argparse.ArgumentParser(description="CNote UTF-8 Chinese GUI Editor")
+    parser.add_argument("--mode", choices=("v1", "v2", "slots"), default="v2")
     parser.add_argument("--backend", choices=("auto", "gtk", "tk"), default="auto")
     parser.add_argument("--init-hex", default="", help="Hex-encoded UTF-8 JSON init payload")
     parser.add_argument("--auto-submit-ms", type=int, default=None, help="Auto-click OK after ms (QA)")
@@ -1311,8 +2687,9 @@ def main() -> int:
         return 2
 
     sexp = build_result_sexp(args.mode, result)
-    sys.stdout.write(sexp + "\n")
-    sys.stdout.flush()
+    if sexp:
+        sys.stdout.write(sexp + "\n")
+        sys.stdout.flush()
     return 0
 
 

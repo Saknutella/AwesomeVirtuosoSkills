@@ -211,7 +211,7 @@ procedure(avsDisabledByUserP(sid)
 ;; ----------------------------------------------------------------------------
 ;; 3. Shared <Key>q Bindkey Dispatcher
 ;; ----------------------------------------------------------------------------
-;; Allows multiple skills (e.g. VPWL Visual Editor, CN Note) to intercept <Key>q
+;; Allows multiple skills (e.g. VPWL Visual Editor, CNote) to intercept <Key>q
 ;; cleanly in any load, enable, disable, or uninstall order without clobbering
 ;; each other or the user's stock Edit Object Properties binding.
 
@@ -1257,7 +1257,7 @@ let((selfPath parts dir entry rec enabledCnt)
     )
     list(nil
       'id             'cn_note
-      'label          "CN Note"
+      'label          "CNote"
       'path           "skills/cn_note/cn_note.il"
       'defaultEnabled t
       'description    "Unified IC25.1+ Native TrueType / Pre-IC25.1 External TTF Chinese notes"

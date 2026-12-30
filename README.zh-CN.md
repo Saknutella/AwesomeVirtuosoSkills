@@ -34,12 +34,12 @@
   <tr>
     <td width="340" align="center">
       <a href="skills/cn_note/README.zh-CN.md">
-        <img src="skills/cn_note/assets/cn_note_overview.png" width="320" alt="CN Note">
+        <img src="skills/cn_note/assets/cn_note_overview.png" width="320" alt="CNote">
       </a>
     </td>
     <td valign="top">
-      <b><a href="skills/cn_note/README.zh-CN.md">CN Note</a></b> &nbsp;<img src="https://img.shields.io/badge/compat-IC%206.1%2B%20%2F%2023.1%20%2F%2025.1%2B-0969da?style=flat" alt="compat IC 6.1+ / 23.1 / 25.1+" align="absmiddle"> <img src="https://img.shields.io/badge/tested%20on-IC%2025.1-2ea44f?style=flat" alt="tested on IC 25.1" align="absmiddle"><br><br>
-      原理图中文注释跨版本自动兼容层插件（兼容 IC6.1+ / IC23.1 / IC25.1+）——统一便携 OA 格式，IC25.1+ 自动启用抗锯齿原生 TrueType（<code>geAddHilightLabel</code>），老版本自动切换外置 TTF 矢量覆盖层（只读视图同样支持一键实时切换）；配合紧贴可选边框、原生 <code>Shift+N</code>/<code>N</code>/<code>q</code>/<code>m</code>/<code>c</code>/<code>Del</code>/<code>u</code> 操作、深色 UTF-8 GTK3/Tkinter 编辑器与零报错 ASCII 回退提示。<br><br>
+      <b><a href="skills/cn_note/README.zh-CN.md">CNote</a></b> &nbsp;<img src="https://img.shields.io/badge/compat-IC%206.1%2B%20%2F%2023.1%20%2F%2025.1%2B-0969da?style=flat" alt="compat IC 6.1+ / 23.1 / 25.1+" align="absmiddle"> <img src="https://img.shields.io/badge/tested%20on-IC%2025.1-2ea44f?style=flat" alt="tested on IC 25.1" align="absmiddle"><br><br>
+      原理图中文注释跨版本自动兼容层插件（兼容 IC6.1+ / IC23.1 / IC25.1+）——统一便携 OA 格式，IC25.1+ 自动启用 8 槽位多字体抗锯齿原生 TrueType（<code>geAddHilightLabel</code> + 自定义 TTF 单条矢量混合回退），老版本自动切换外置 TTF 矢量覆盖层（只读视图同样支持一键实时切换）；未选中零边框 + 选中原生紧贴高亮框、实时黄色无边框跟随鼠标预览、原生 <code>Shift+N</code>/<code>N</code>/<code>q</code>/<code>m</code>/<code>c</code>/<code>Del</code>/<code>u</code> 操作、深色 UTF-8 GTK3/Tkinter 编辑器内置一体化字体与槽位映射管理弹窗，以及零报错 ASCII 回退提示。<br><br>
       <a href="skills/cn_note/README.zh-CN.md">详细文档</a> &middot;
       <a href="skills/cn_note/cn_note.il"><code>cn_note.il</code></a>
     </td>
@@ -91,7 +91,7 @@ load("/path/to/AwesomeVirtuosoSkills/loader.il")
   avsDisabledSkills = '(cn_note)
   load("/path/to/AwesomeVirtuosoSkills/loader.il")
   ```
-- **共享 `<Key>q` 快捷键调度**：多插件（`CN Note`、`VPWL Visual Editor` 等）按任意顺序加载或禁停均可安全共享 `q` 快捷键，未命中时自动透传给原生属性编辑。
+- **共享 `<Key>q` 快捷键调度**：多插件（`CNote`、`VPWL Visual Editor` 等）按任意顺序加载或禁停均可安全共享 `q` 快捷键，未命中时自动透传给原生属性编辑。
 - **原生 Help / About 弹窗**：点击 `About AwesomeSkills (Help)...` 或各插件内的 `Help / About...` 即可弹出 Cadence 原生快捷键速查卡；执行 `avsUninstall()` 可一键无痕还原。
 
 ---

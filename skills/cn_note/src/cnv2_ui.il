@@ -1,5 +1,5 @@
 ;;; ============================================================================
-;;; cnv2_ui.il - Schematic Editor "CN Note v2" pulldown menu, async native UTF-8
+;;; cnv2_ui.il - Schematic Editor "CNote" pulldown menu, async native UTF-8
 ;;;              Chinese GUI editor (GTK3 primary -> Tkinter fallback via
 ;;;              ipcBeginProcess), Virtuoso hiCreateAppForm fallback, and
 ;;;              click/selected Place / Edit / Move / Delete / Preview flows.
@@ -306,6 +306,90 @@ procedure(cnV2UiJsonFontLabels(fonts)
   )
 )
 
+procedure(cnV2UiJsonActiveSlots()
+  let((assigns parts slot fk)
+    parts = nil
+    assigns = if(isCallable('cnV2NativeGetSlotAssignments) then
+                car(errset(cnV2NativeGetSlotAssignments()))
+              else
+                nil
+              )
+    when(listp(assigns)
+      foreach(entry assigns
+        when(listp(entry) && stringp(car(entry))
+          slot = car(entry)
+          fk = cadr(entry)
+          when(stringp(fk) && strlen(fk) > 0
+            parts = cons(
+              strcat("[" cnV2UiJsonEscapeStr(slot) "," cnV2UiJsonEscapeStr(fk) "]")
+              parts
+            )
+          )
+        )
+      )
+    )
+    strcat("[" buildString(reverse(parts) ",") "]")
+  )
+)
+
+procedure(cnV2UiJsonFontMeta(fonts)
+  let((metaList parts fk path ttcIdx ps elig slot psJson slotJson cfg)
+    parts = nil
+    metaList = if(isCallable('cnV2NativeGetFontMetaList) then
+                 car(errset(cnV2NativeGetFontMetaList()))
+               else
+                 nil
+               )
+    if(listp(metaList) && dtpr(metaList) then
+      foreach(m metaList
+        when(listp(m) && stringp(nth(0 m))
+          fk = nth(0 m)
+          path = if(stringp(nth(1 m)) then nth(1 m) else "")
+          ttcIdx = if(fixp(nth(2 m)) then nth(2 m) else 0)
+          ps = nth(3 m)
+          elig = nth(4 m)
+          slot = nth(5 m)
+          psJson = if(stringp(ps) && strlen(ps) > 0 then cnV2UiJsonEscapeStr(ps) else "\"\"")
+          slotJson = if(stringp(slot) && strlen(slot) > 0 then cnV2UiJsonEscapeStr(slot) else "null")
+          parts = cons(
+            strcat(
+              "{\"key\":" cnV2UiJsonEscapeStr(fk)
+              ",\"path\":" cnV2UiJsonEscapeStr(path)
+              ",\"ttcIdx\":" sprintf(nil "%d" ttcIdx)
+              ",\"psName\":" psJson
+              ",\"eligible\":" if(elig then "true" else "false")
+              ",\"slot\":" slotJson
+              "}"
+            )
+            parts
+          )
+        )
+      )
+    else
+      foreach(fk fonts
+        when(stringp(fk) && strlen(fk) > 0
+          cfg = when(boundp('cnV2Fonts) && tablep(cnV2Fonts) cnV2Fonts[fk])
+          path = if(dtpr(cfg) && stringp(cfg->ttfPath) then cfg->ttfPath else "")
+          ttcIdx = if(dtpr(cfg) && fixp(cfg->ttcIndex) then cfg->ttcIndex else 0)
+          parts = cons(
+            strcat(
+              "{\"key\":" cnV2UiJsonEscapeStr(fk)
+              ",\"path\":" cnV2UiJsonEscapeStr(path)
+              ",\"ttcIdx\":" sprintf(nil "%d" ttcIdx)
+              ",\"psName\":\"\""
+              ",\"eligible\":false"
+              ",\"slot\":null"
+              "}"
+            )
+            parts
+          )
+        )
+      )
+    )
+    strcat("[" buildString(reverse(parts) ",") "]")
+  )
+)
+
 procedure(cnV2UiUtf8ToHex(str)
   let((s n i b parts)
     s = if(stringp(str) then str else "")
@@ -361,6 +445,10 @@ procedure(cnV2UiBuildInitJson(action props)
       ",\"lineSpacing\":" sprintf(nil "%g" ls)
       ",\"fallback\":" cnV2UiJsonEscapeStr(fb)
       ",\"status\":" cnV2UiJsonEscapeStr(status)
+      ",\"oaSlots\":" cnV2UiJsonStringArray(cnV2UiNativeSlotOrder())
+      ",\"slots\":" cnV2UiJsonActiveSlots()
+      ",\"fontMeta\":" cnV2UiJsonFontMeta(fonts)
+      ",\"nativeReady\":" if(isCallable('cnV2NativeIsReady) && car(errset(cnV2NativeIsReady())) then "true" else "false")
       "}"
     )
   )
@@ -425,22 +513,23 @@ procedure(cnV2GuiBackendQueue()
   )
 )
 
-procedure(cnV2GuiBuildCmd(backend scriptPath initHex)
-  prog((py extra)
+procedure(cnV2GuiBuildCmd(backend scriptPath initHex @optional (guiMode "v2"))
+  prog((py extra modeArg)
     extra = if(stringp(cnV2GuiExtraArgs) && strlen(cnV2GuiExtraArgs) > 0 then strcat(" " cnV2GuiExtraArgs) else "")
+    modeArg = if(stringp(guiMode) && strlen(guiMode) > 0 then guiMode else "v2")
     cond(
       (backend == "gtk"
         unless(isFile("/usr/bin/python3") return(nil))
         return(sprintf(nil
-          "env -u LD_LIBRARY_PATH LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 /usr/bin/python3 '%s' --mode v2 --backend gtk --init-hex %s%s"
-          scriptPath initHex extra))
+          "env -u LD_LIBRARY_PATH LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 /usr/bin/python3 '%s' --mode %s --backend gtk --init-hex %s%s"
+          scriptPath modeArg initHex extra))
       )
       (backend == "tk"
         py = cnV2GuiFindTkPython()
         unless(py return(nil))
         return(sprintf(nil
-          "env LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 '%s' '%s' --mode v2 --backend tk --init-hex %s%s"
-          py scriptPath initHex extra))
+          "env LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 '%s' '%s' --mode %s --backend tk --init-hex %s%s"
+          py scriptPath modeArg initHex extra))
       )
       (t
         return(nil)
@@ -460,7 +549,7 @@ procedure(cnV2GuiParseResult(buf)
     )
     hit = nil
     foreach(item parsed
-      when(listp(item) && dtpr(assoc('ok item))
+      when(listp(item) && (dtpr(assoc('ok item)) || dtpr(assoc('action item)))
         hit = item
       )
     )
@@ -622,7 +711,7 @@ procedure(cnV2GhostStop()
   )
 )
 
-procedure(cnV2GhostStart(win spec @optional (cmdName "Place CN Note v2"))
+procedure(cnV2GhostStart(win spec @optional (cmdName "Place CNote"))
   prog((w cv gdata lpp hs rawPt pt seq)
     cnV2GhostStop()
     when(boundp('cnV2GhostEnabled) && !cnV2GhostEnabled
@@ -759,15 +848,15 @@ procedure(cnV2UiStartPlaceEnterPoint()
     if(isCallable('enterPoint) then
       win = cnV2GhostResolveWindow(nil)
       when(cnV2UiPendingSpec
-        car(errset(cnV2GhostStart(win cnV2UiPendingSpec "Place CN Note v2")))
+        car(errset(cnV2GhostStart(win cnV2UiPendingSpec "Place CNote")))
       )
       enterPoint(
-        ?prompts list("Click location to place CN Note v2 (ESC to cancel):")
+        ?prompts list("Click location to place CNote (ESC to cancel):")
         ?doneProc "cnV2UiPlaceDoneProc"
-        ?cmdName "Place CN Note v2"
+        ?cmdName "Place CNote"
       )
     else
-      warn("[cnfont_v2] enterPoint unavailable.\n")
+      warn("[CNote] enterPoint unavailable.\n")
       nil
     )
   )
@@ -776,7 +865,7 @@ procedure(cnV2UiStartPlaceEnterPoint()
 procedure(cnV2GuiApplySpec(spec editTarget)
   prog((res)
     when(!spec || !stringp(spec->text) || strlen(spec->text) == 0
-      warn("[cnfont_v2] Text is empty; nothing created.\n")
+      warn("[CNote] Text is empty; nothing created.\n")
       return(nil)
     )
     cnV2UiLastSpec = spec
@@ -793,9 +882,9 @@ procedure(cnV2GuiApplySpec(spec editTarget)
         ?fallback spec->fallback
         ?allowIpc t)
       if(res then
-        printf("[cnfont_v2] Updated CN Note v2 successfully.\n")
+        printf("[CNote] Updated CNote successfully.\n")
       else
-        warn("[cnfont_v2] Failed to update CN Note v2.\n")
+        warn("[CNote] Failed to update CNote.\n")
       )
       return(res)
     else
@@ -807,23 +896,78 @@ procedure(cnV2GuiApplySpec(spec editTarget)
 )
 
 procedure(cnV2GuiHandleParsedResult(res editTarget)
-  prog((okFlag reg rawTxt txt font style color h just orient ls fb spec ttcIdx)
+  prog((action okFlag regList reg entry rKey rPath ttcIdx canonKey keyRemap
+        slotList remappedSlots slot fk
+        rawTxt txt font style color h just orient ls fb spec)
+    action = cnV2GuiAlistVal(res 'action nil)
     okFlag = cnV2GuiAlistVal(res 'ok nil)
-    unless(okFlag
+    unless(action == "apply_fonts_only" || okFlag
       return(nil)
     )
-    reg = cnV2GuiAlistVal(res 'registerFont nil)
-    when(listp(reg) && length(reg) >= 2 && stringp(car(reg)) && stringp(cadr(reg))
-      ttcIdx = if(length(reg) >= 3 && fixp(caddr(reg)) then caddr(reg) else 0)
-      when(isCallable('cnV2RegisterFont)
-        car(errset(cnV2RegisterFont(car(reg) cadr(reg) ?ttcIndex ttcIdx)))
+
+    keyRemap = makeTable('cnV2GuiKeyRemapTmp nil)
+
+    ;; Apply batch newly added fonts (registerFonts) + backward-compat single registerFont
+    regList = cnV2GuiAlistVal(res 'registerFonts nil)
+    when(listp(regList) && isCallable('cnV2RegisterFont)
+      foreach(entry regList
+        when(listp(entry) && length(entry) >= 2 && stringp(car(entry)) && stringp(cadr(entry))
+          rKey = car(entry)
+          rPath = cadr(entry)
+          ttcIdx = if(length(entry) >= 3 && fixp(caddr(entry)) then caddr(entry) else 0)
+          canonKey = car(errset(cnV2RegisterFont(rKey rPath ?ttcIndex ttcIdx)))
+          when(stringp(canonKey) && strlen(canonKey) > 0 && canonKey != rKey
+            keyRemap[rKey] = canonKey
+          )
+        )
       )
+    )
+    reg = cnV2GuiAlistVal(res 'registerFont nil)
+    when(listp(reg) && length(reg) >= 2 && stringp(car(reg)) && stringp(cadr(reg)) && isCallable('cnV2RegisterFont)
+      rKey = car(reg)
+      rPath = cadr(reg)
+      ttcIdx = if(length(reg) >= 3 && fixp(caddr(reg)) then caddr(reg) else 0)
+      canonKey = car(errset(cnV2RegisterFont(rKey rPath ?ttcIndex ttcIdx)))
+      when(stringp(canonKey) && strlen(canonKey) > 0 && canonKey != rKey
+        keyRemap[rKey] = canonKey
+      )
+    )
+
+    ;; Apply updated OA font slot mappings if emitted
+    slotList = cnV2GuiAlistVal(res 'slotAssignments nil)
+    when(listp(slotList) && dtpr(slotList) && isCallable('cnV2NativeAssignSlots)
+      remappedSlots = nil
+      foreach(entry slotList
+        when(dtpr(entry) && stringp(car(entry))
+          slot = car(entry)
+          fk = if(dtpr(cdr(entry)) then cadr(entry) else cdr(entry))
+          when(stringp(fk) && stringp(keyRemap[fk])
+            fk = keyRemap[fk]
+          )
+          remappedSlots = cons(list(slot fk) remappedSlots)
+        )
+      )
+      remappedSlots = reverse(remappedSlots)
+      when(dtpr(remappedSlots)
+        car(errset(cnV2NativeAssignSlots(remappedSlots)))
+        when(isCallable('avsSetMenuItemText)
+          errset(avsSetMenuItemText('cnV2AvsEngine cnV2UiRenderModeMenuText()))
+        )
+      )
+    )
+
+    when(action == "apply_fonts_only"
+      printf("[CNote] Applied font and Native TTF slot mapping updates.\n")
+      return(t)
     )
 
     rawTxt = cnV2GuiAlistVal(res 'text "")
     txt = cnV2AsciiEscapesToUtf8(if(stringp(rawTxt) then rawTxt else ""))
     font = cnV2GuiAlistVal(res 'font "sarasa-regular")
     unless(stringp(font) && strlen(font) > 0 font = "sarasa-regular")
+    when(stringp(keyRemap[font])
+      font = keyRemap[font]
+    )
     style = cnV2CoreNormalizeStyle(cnV2GuiAlistVal(res 'style "stroke"))
     color = cnV2CoreNormalizeColor(cnV2GuiAlistVal(res 'color "white"))
     h = cnV2GuiAlistVal(res 'height 0.1)
@@ -870,8 +1014,16 @@ procedure(cnV2GuiIpcErrCB(cid data)
   )
 )
 
+procedure(cnV2GuiOpenNativeFallback(guiMode editTarget)
+  if(guiMode == "slots" then
+    cnV2OpenSlotManagerNative()
+  else
+    cnV2OpenNativeForm(editTarget)
+  )
+)
+
 procedure(cnV2GuiIpcExitCB(cid exitStatus)
-  prog((ctx parsed rem nextBackend)
+  prog((ctx parsed rem nextBackend guiMode)
     when(cnV2GuiIpcCid == cid
       cnV2GuiIpcCid = nil
     )
@@ -879,10 +1031,16 @@ procedure(cnV2GuiIpcExitCB(cid exitStatus)
       return(nil)
     )
     remove(cid cnV2GuiIpcCtx)
+    guiMode = if(stringp(ctx->guiMode) then ctx->guiMode else "v2")
 
     parsed = if(exitStatus == 0 then cnV2GuiParseResult(ctx->buf) else nil)
     when(parsed
       cnV2GuiHandleParsedResult(parsed ctx->editTarget)
+      return(t)
+    )
+
+    ;; Clean exit 0 with empty stdout in --mode slots = user clicked Cancel
+    when(exitStatus == 0 && guiMode == "slots"
       return(t)
     )
 
@@ -891,31 +1049,32 @@ procedure(cnV2GuiIpcExitCB(cid exitStatus)
     if(listp(rem) && car(rem) then
       nextBackend = car(rem)
       if(nextBackend == "native" then
-        warn("[cnfont_v2] External UTF-8 GUI unavailable (exit=%L); falling back to native Virtuoso form.\n" exitStatus)
-        cnV2OpenNativeForm(ctx->editTarget)
+        warn("[CNote] External UTF-8 GUI unavailable (exit=%L); falling back to native Virtuoso form.\n" exitStatus)
+        cnV2GuiOpenNativeFallback(guiMode ctx->editTarget)
       else
-        cnV2GuiLaunchFromQueue(rem ctx->initHex ctx->editTarget)
+        cnV2GuiLaunchFromQueue(rem ctx->initHex ctx->editTarget guiMode)
       )
     else
-      warn("[cnfont_v2] External UTF-8 GUI failed (exit=%L); falling back to native Virtuoso form.\n" exitStatus)
-      cnV2OpenNativeForm(ctx->editTarget)
+      warn("[CNote] External UTF-8 GUI failed (exit=%L); falling back to native Virtuoso form.\n" exitStatus)
+      cnV2GuiOpenNativeFallback(guiMode ctx->editTarget)
     )
     return(nil)
   )
 )
 
-procedure(cnV2GuiLaunchFromQueue(queue initHex editTarget)
-  prog((scriptPath cur backend rest cmd cid)
+procedure(cnV2GuiLaunchFromQueue(queue initHex editTarget @optional (guiMode "v2"))
+  prog((scriptPath cur backend rest cmd cid modeArg)
+    modeArg = if(stringp(guiMode) && strlen(guiMode) > 0 then guiMode else "v2")
     scriptPath = cnV2GuiScriptPath()
     cur = queue
     while(cur
       backend = car(cur)
       rest = cdr(cur)
       if(backend == "native" then
-        return(cnV2OpenNativeForm(editTarget))
+        return(cnV2GuiOpenNativeFallback(modeArg editTarget))
       )
       cmd = if(isFile(scriptPath) && isCallable('ipcBeginProcess) then
-        cnV2GuiBuildCmd(backend scriptPath initHex)
+        cnV2GuiBuildCmd(backend scriptPath initHex modeArg)
       else
         nil
       )
@@ -929,6 +1088,7 @@ procedure(cnV2GuiLaunchFromQueue(queue initHex editTarget)
             'editTarget editTarget
             'initHex initHex
             'backend backend
+            'guiMode modeArg
             'remaining rest
           )
           return(cid)
@@ -936,7 +1096,7 @@ procedure(cnV2GuiLaunchFromQueue(queue initHex editTarget)
       )
       cur = rest
     )
-    return(cnV2OpenNativeForm(editTarget))
+    return(cnV2GuiOpenNativeFallback(modeArg editTarget))
   )
 )
 
@@ -1024,10 +1184,10 @@ procedure(cnV2UiPlaceDoneProc(win done pts)
       )
       cond(
         (null(cv)
-          warn("[cnfont_v2] No active editable schematic cellView.\n")
+          warn("[CNote] No active editable schematic cellView.\n")
         )
         (cv~>mode == "r"
-          warn("[cnfont_v2] Current cellView is read-only.\n")
+          warn("[CNote] Current cellView is read-only.\n")
         )
         (t
           lbl = cnV2CreateNote(cv pt spec->text
@@ -1041,14 +1201,14 @@ procedure(cnV2UiPlaceDoneProc(win done pts)
             ?fallback spec->fallback
             ?allowIpc t)
           if(lbl then
-            printf("[cnfont_v2] Placed note (%s/%s) at %L.\n" spec->font spec->style pt)
+            printf("[CNote] Placed note (%s/%s) at %L.\n" spec->font spec->style pt)
           else
-            warn("[cnfont_v2] Failed to create CN Note v2.\n")
+            warn("[CNote] Failed to create CNote.\n")
           )
         )
       )
     else
-      printf("[cnfont_v2] Placement cancelled.\n")
+      printf("[CNote] Placement cancelled.\n")
     )
     t
   )
@@ -1063,7 +1223,7 @@ procedure(cnV2UiEditPickDoneProc(win done pts)
       if(hit then
         cnV2OpenForm(hit)
       else
-        cnV2UiInfoBox("Edit CN Note v2" "No CN Note v2 found at clicked location.")
+        cnV2UiInfoBox("Edit CNote" "No CNote found at clicked location.")
       )
     )
     t
@@ -1078,9 +1238,9 @@ procedure(cnV2UiMoveTargetDoneProc(win done pts)
     when(done && listp(pts) && car(pts) && cnV2IsV2Note(lbl)
       pt = car(pts)
       if(cnV2MoveNote(lbl pt) then
-        printf("[cnfont_v2] Moved CN Note v2 to %L.\n" pt)
+        printf("[CNote] Moved CNote to %L.\n" pt)
       else
-        warn("[cnfont_v2] Failed to move CN Note v2.\n")
+        warn("[CNote] Failed to move CNote.\n")
       )
     )
     t
@@ -1099,17 +1259,17 @@ procedure(cnV2UiMovePickDoneProc(win done pts)
           let((mprops)
             mprops = cnV2ReadNoteProps(hit)
             when(mprops
-              car(errset(cnV2GhostStart(win mprops "Move CN Note v2 Target")))
+              car(errset(cnV2GhostStart(win mprops "Move CNote Target")))
             )
           )
           enterPoint(
-            ?prompts list("Click new anchor point for CN Note v2 (ESC to cancel):")
+            ?prompts list("Click new anchor point for CNote (ESC to cancel):")
             ?doneProc "cnV2UiMoveTargetDoneProc"
-            ?cmdName "Move CN Note v2 Target"
+            ?cmdName "Move CNote Target"
           )
         )
       else
-        cnV2UiInfoBox("Move CN Note v2" "No CN Note v2 found at clicked location.")
+        cnV2UiInfoBox("Move CNote" "No CNote found at clicked location.")
       )
     )
     t
@@ -1124,13 +1284,13 @@ procedure(cnV2UiDeletePickDoneProc(win done pts)
       hit = cnV2HitTest(cv pt)
       if(hit then
         if(cv && cv~>mode == "r" then
-          cnV2UiInfoBox("Delete CN Note v2" "Current cellView is read-only.")
+          cnV2UiInfoBox("Delete CNote" "Current cellView is read-only.")
         else
           cnV2DeleteNote(hit)
-          printf("[cnfont_v2] Deleted CN Note v2.\n")
+          printf("[CNote] Deleted CNote.\n")
         )
       else
-        cnV2UiInfoBox("Delete CN Note v2" "No CN Note v2 found at clicked location.")
+        cnV2UiInfoBox("Delete CNote" "No CNote found at clicked location.")
       )
     )
     t
@@ -1244,7 +1404,7 @@ procedure(cnV2UiEnsureForm()
       )
       cnV2Form = hiCreateAppForm(
         ?name 'cnV2Form
-        ?formTitle "CN Note v2 (Native Virtuoso Form)"
+        ?formTitle "CNote (Native Virtuoso Form)"
         ?callback list("cnV2UiFormCB(hiGetCurrentForm())" "cnV2UiCancelCB(hiGetCurrentForm())")
         ?buttonLayout 'OKCancel
         ?dontBlock t
@@ -1273,7 +1433,7 @@ procedure(cnV2UiEnsureForm()
 procedure(cnV2OpenNativeForm(@optional editLbl)
   prog((f props preset fonts curFont)
     unless(cnV2UiAvailable()
-      warn("[cnfont_v2] GUI is unavailable (-nograph); use cnV2CreateNote() / cnV2EditNote().\n")
+      warn("[CNote] GUI is unavailable (-nograph); use cnV2CreateNote() / cnV2EditNote().\n")
       return(nil)
     )
     f = cnV2UiEnsureForm()
@@ -1287,11 +1447,11 @@ procedure(cnV2OpenNativeForm(@optional editLbl)
       editLbl = cnV2ResolveNoteLabel(editLbl)
       props = cnV2ReadNoteProps(editLbl)
       unless(props
-        cnV2UiInfoBox("CN Note v2" "Selected object is not a CN Note v2 note.")
+        cnV2UiInfoBox("CNote" "Selected object is not a CNote.")
         return(nil)
       )
       cnV2UiEditLbl = editLbl
-      hiSetFormName(f "Edit CN Note v2 (Native Form)")
+      hiSetFormName(f "Edit CNote (Native Form)")
       f->cnV2TextField->value = cnV2Utf8ToAsciiEscapes(props->text)
       curFont = props->font
       unless(member(curFont fonts)
@@ -1310,7 +1470,7 @@ procedure(cnV2OpenNativeForm(@optional editLbl)
       f->cnV2FallbackField->value = cnV2Utf8ToAsciiEscapes(props->fallback)
     else
       cnV2UiEditLbl = nil
-      hiSetFormName(f "Place CN Note v2 (Native Form)")
+      hiSetFormName(f "Place CNote (Native Form)")
       when(stringp(f->cnV2TextField->value)
         f->cnV2TextField->value = cnV2Utf8ToAsciiEscapes(f->cnV2TextField->value)
       )
@@ -1327,7 +1487,7 @@ procedure(cnV2OpenNativeForm(@optional editLbl)
 procedure(cnV2OpenForm(@optional editLbl)
   prog((props action initJson initHex queue)
     unless(cnV2UiAvailable()
-      warn("[cnfont_v2] GUI is unavailable (-nograph); use cnV2CreateNote() / cnV2EditNote().\n")
+      warn("[CNote] GUI is unavailable (-nograph); use cnV2CreateNote() / cnV2EditNote().\n")
       return(nil)
     )
     props = nil
@@ -1335,7 +1495,7 @@ procedure(cnV2OpenForm(@optional editLbl)
       editLbl = cnV2ResolveNoteLabel(editLbl)
       props = cnV2ReadNoteProps(editLbl)
       unless(props
-        cnV2UiInfoBox("CN Note v2" "Selected object is not a CN Note v2 note.")
+        cnV2UiInfoBox("CNote" "Selected object is not a CNote.")
         return(nil)
       )
     )
@@ -1347,7 +1507,7 @@ procedure(cnV2OpenForm(@optional editLbl)
 
     ;; Prevent duplicate concurrent external GUI dialogs
     when(cnV2GuiIpcCid && isCallable('ipcIsAliveProcess) && car(errset(ipcIsAliveProcess(cnV2GuiIpcCid)))
-      warn("[cnfont_v2] CN Note v2 UTF-8 GUI dialog is already open.\n")
+      warn("[CNote] CNote UTF-8 GUI dialog is already open.\n")
       return(nil)
     )
 
@@ -1393,12 +1553,12 @@ procedure(cnV2EditInteractive()
     else
       if(isCallable('enterPoint) then
         enterPoint(
-          ?prompts list("Click a CN Note v2 to edit (ESC to cancel):")
+          ?prompts list("Click a CNote to edit (ESC to cancel):")
           ?doneProc "cnV2UiEditPickDoneProc"
-          ?cmdName "Edit CN Note v2"
+          ?cmdName "Edit CNote"
         )
       else
-        cnV2UiInfoBox("Edit CN Note v2" "Select a CN Note v2 or use cnV2EditNote(lbl ...).")
+        cnV2UiInfoBox("Edit CNote" "Select a CNote or use cnV2EditNote(lbl ...).")
       )
     )
   )
@@ -1413,21 +1573,21 @@ procedure(cnV2MoveInteractive()
         let((mprops)
           mprops = cnV2ReadNoteProps(hit)
           when(mprops
-            car(errset(cnV2GhostStart(nil mprops "Move CN Note v2 Target")))
+            car(errset(cnV2GhostStart(nil mprops "Move CNote Target")))
           )
         )
         enterPoint(
-          ?prompts list("Click new anchor point for selected CN Note v2 (ESC to cancel):")
+          ?prompts list("Click new anchor point for selected CNote (ESC to cancel):")
           ?doneProc "cnV2UiMoveTargetDoneProc"
-          ?cmdName "Move CN Note v2 Target"
+          ?cmdName "Move CNote Target"
         )
       )
     else
       when(isCallable('enterPoint)
         enterPoint(
-          ?prompts list("Click a CN Note v2 to move (ESC to cancel):")
+          ?prompts list("Click a CNote to move (ESC to cancel):")
           ?doneProc "cnV2UiMovePickDoneProc"
-          ?cmdName "Move CN Note v2"
+          ?cmdName "Move CNote"
         )
       )
     )
@@ -1455,14 +1615,14 @@ procedure(cnV2DeleteInteractive()
           cnt = cnt + 1
         )
       )
-      printf("[cnfont_v2] Deleted %d selected CN Note v2 object(s).\n" cnt)
+      printf("[CNote] Deleted %d selected CNote object(s).\n" cnt)
       cnt
     else
       when(isCallable('enterPoint)
         enterPoint(
-          ?prompts list("Click a CN Note v2 to delete (ESC to cancel):")
+          ?prompts list("Click a CNote to delete (ESC to cancel):")
           ?doneProc "cnV2UiDeletePickDoneProc"
-          ?cmdName "Delete CN Note v2"
+          ?cmdName "Delete CNote"
         )
       )
       0
@@ -1478,10 +1638,10 @@ procedure(cnV2TogglePreviewAction()
         errset(avsSetMenuItemText('cnV2AvsPreview
           sprintf(nil "Toggle Fallback Preview (No-SKILL View) [%s]" if(st then "ON" else "OFF"))))
       )
-      printf("[cnfont_v2] Fallback Preview is now %s.\n" if(st then "ON (No-SKILL view)" else "OFF (External TTF view)"))
+      printf("[CNote] Fallback Preview is now %s.\n" if(st then "ON (No-SKILL view)" else "OFF (External TTF view)"))
       st
     else
-      warn("[cnfont_v2] cnV2TogglePreview not loaded.\n")
+      warn("[CNote] cnV2TogglePreview not loaded.\n")
       nil
     )
   )
@@ -1492,7 +1652,7 @@ procedure(cnV2RefreshActiveWindow()
     w = when(isCallable('hiGetCurrentWindow) car(errset(hiGetCurrentWindow())))
     if(w && isCallable('cnV2IsSchematicWindow) && cnV2IsSchematicWindow(w) && isCallable('cnV2SyncWindow) then
       synced = cnV2SyncWindow(w t t)
-      printf("[cnfont_v2] Refreshed active schematic window overlays.\n")
+      printf("[CNote] Refreshed active schematic window overlays.\n")
       synced
     else
       cnV2RefreshAllAction()
@@ -1503,7 +1663,7 @@ procedure(cnV2RefreshActiveWindow()
 procedure(cnV2RefreshAllAction()
   let((cnt)
     cnt = if(isCallable('cnV2AttachToOpenWindows) then cnV2AttachToOpenWindows() else 0)
-    printf("[cnfont_v2] Refreshed %d open schematic window(s).\n" cnt)
+    printf("[CNote] Refreshed %d open schematic window(s).\n" cnt)
     cnt
   )
 )
@@ -1566,7 +1726,7 @@ procedure(cnV2ShowStatus()
     st = cnV2Status(t)
     slotTbl = cnV2UiFormatSlotTable()
     fullMsg = if(stringp(slotTbl) && strlen(slotTbl) > 0 then strcat(st "\n" slotTbl) else st)
-    cnV2UiInfoBox("CNFont v2 Status / External Fonts" fullMsg)
+    cnV2UiInfoBox("CNote Status / External Fonts" fullMsg)
   )
 )
 
@@ -1662,11 +1822,11 @@ procedure(cnV2SlotMgrApplyCB(form)
       when(isCallable('avsSetMenuItemText)
         errset(avsSetMenuItemText('cnV2AvsEngine cnV2UiRenderModeMenuText()))
       )
-      printf("[cnfont_v2] Updated Native TTF 8-slot fontsOverrideMapping: %s\n"
+      printf("[CNote] Updated Native TTF 8-slot fontsOverrideMapping: %s\n"
         cnV2UiActiveOverrideMappingStr())
       return(res)
     else
-      warn("[cnfont_v2] cnV2NativeAssignSlots is unavailable.\n")
+      warn("[CNote] cnV2NativeAssignSlots is unavailable.\n")
       return(nil)
     )
   )
@@ -1729,7 +1889,7 @@ procedure(cnV2SlotMgrEnsureForm()
 
       cnV2SlotMgrForm = hiCreateAppForm(
         ?name 'cnV2SlotMgrForm
-        ?formTitle "CN Note - Manage Native TTF Slots (8)"
+        ?formTitle "CNote - Native TTF Slots (8)"
         ?callback list("cnV2SlotMgrApplyCB(hiGetCurrentForm())" "cnV2SlotMgrCancelCB(hiGetCurrentForm())")
         ?buttonLayout 'OKCancelApply
         ?dontBlock t
@@ -1741,15 +1901,15 @@ procedure(cnV2SlotMgrEnsureForm()
   )
 )
 
-procedure(cnV2OpenSlotManager()
+procedure(cnV2OpenSlotManagerNative()
   prog((f)
     unless(cnV2UiAvailable()
-      warn("[cnfont_v2] GUI is unavailable (-nograph); use cnV2NativeAssignSlots().\n")
+      warn("[CNote] GUI is unavailable (-nograph); use cnV2NativeAssignSlots().\n")
       return(nil)
     )
     unless(isCallable('cnV2VersionAtLeast) && car(errset(cnV2VersionAtLeast(25 1)))
       cnV2UiInfoBox(
-        "CN Note - Native TTF Slots (8)"
+        "CNote - Native TTF Slots (8)"
         "IC25.1+ Native TrueType 8-slot fontsOverrideMapping requires Virtuoso IC25.1 or newer.\nOn Pre-IC25.1, all registered fonts render automatically via External TTF Vector Overlays."
         'cnV2SlotMgrInfoBox
       )
@@ -1766,8 +1926,33 @@ procedure(cnV2OpenSlotManager()
   )
 )
 
+procedure(cnV2OpenSlotManager()
+  prog((initJson initHex queue)
+    unless(cnV2UiAvailable()
+      warn("[CNote] GUI is unavailable (-nograph); use cnV2NativeAssignSlots().\n")
+      return(nil)
+    )
+    when(cnV2UseNativeForm || (stringp(cnV2GuiBackend) && lowerCase(cnV2GuiBackend) == "native")
+      return(cnV2OpenSlotManagerNative())
+    )
+    when(cnV2GuiIpcCid && isCallable('ipcIsAliveProcess) && car(errset(ipcIsAliveProcess(cnV2GuiIpcCid)))
+      warn("[CNote] CNote UTF-8 GUI dialog is already open.\n")
+      return(nil)
+    )
+    when(isCallable('cnV2VersionAtLeast) && car(errset(cnV2VersionAtLeast(25 1))) &&
+         isCallable('cnV2NativeAutoInit) &&
+         (!isCallable('cnV2NativeIsReady) || !car(errset(cnV2NativeIsReady())))
+      car(errset(cnV2NativeAutoInit()))
+    )
+    initJson = cnV2UiBuildInitJson("slots" nil)
+    initHex = cnV2UiUtf8ToHex(initJson)
+    queue = cnV2GuiBackendQueue()
+    return(cnV2GuiLaunchFromQueue(queue initHex nil "slots"))
+  )
+)
+
 ;; ----------------------------------------------------------------------------
-;; Schematic Editor "CN Note v2" Pulldown Menu
+;; Schematic Editor "CNote" Pulldown Menu
 ;; ----------------------------------------------------------------------------
 
 procedure(cnV2BuildSchMenu()
@@ -1780,22 +1965,22 @@ procedure(cnV2BuildSchMenu()
     )
     itPlace = hiCreateMenuItem(
       ?name 'cnV2MenuPlace
-      ?itemText "Place CN Note..."
+      ?itemText "Place CNote..."
       ?callback "cnV2PlaceInteractive()"
     )
     itEdit = hiCreateMenuItem(
       ?name 'cnV2MenuEdit
-      ?itemText "Edit CN Note (Click / Selected)..."
+      ?itemText "Edit CNote (Click / Selected)..."
       ?callback "cnV2EditInteractive()"
     )
     itMove = hiCreateMenuItem(
       ?name 'cnV2MenuMove
-      ?itemText "Move CN Note (Click)..."
+      ?itemText "Move CNote (Click)..."
       ?callback "cnV2MoveInteractive()"
     )
     itDel = hiCreateMenuItem(
       ?name 'cnV2MenuDelete
-      ?itemText "Delete CN Note (Click / Selected)"
+      ?itemText "Delete CNote (Click / Selected)"
       ?callback "cnV2DeleteInteractive()"
     )
     itPrev = hiCreateMenuItem(
@@ -1820,7 +2005,7 @@ procedure(cnV2BuildSchMenu()
     )
     cnV2PulldownMenu = hiCreatePulldownMenu(
       'cnV2PulldownMenu
-      "CN Note v2"
+      "CNote"
       list(itPlace itEdit itMove itDel itPrev itRef itNat itStat)
     )
     return(cnV2PulldownMenu)
@@ -1938,7 +2123,7 @@ procedure(cnV2InjectButtonIntoForm(formSym)
     )
     btn = hiCreateButton(
       ?name 'cnV2NoteJumpBtn
-      ?buttonText "CN Note v2 (Chinese)..."
+      ?buttonText "CNote (Chinese / Unicode)..."
       ?callback "cnV2JumpFromNativeNoteForm()"
     )
     if(f->_layoutType == 'hiLayoutForm && isCallable('hiInsertItemToLayout) then
@@ -1968,11 +2153,11 @@ procedure(cnV2ToggleNoteButton()
   if(cnV2NoteButtonEnabled then
     cnV2EnsureNoteFormButtons()
     cnV2InstallNoteBindKeys()
-    printf("[cnfont_v2] Native N / Shift+N jump button is now ON.\n")
+    printf("[CNote] Native N / Shift+N jump button is now ON.\n")
   else
     cnV2RemoveNoteFormButtons()
     cnV2RestoreNoteBindKeys()
-    printf("[cnfont_v2] Native N / Shift+N jump button is now OFF.\n")
+    printf("[CNote] Native N / Shift+N jump button is now OFF.\n")
   )
   when(isCallable('avsSetMenuItemText)
     errset(avsSetMenuItemText('cnV2AvsToggleBtn
@@ -2193,10 +2378,10 @@ procedure(cnV2ToggleQHook()
   cnV2QHookEnabled = !cnV2QHookEnabled
   if(cnV2QHookEnabled then
     cnV2InstallQHook()
-    printf("[cnfont_v2] Native 'q' edit interception is now ON.\n")
+    printf("[CNote] Native 'q' edit interception is now ON.\n")
   else
     cnV2UninstallQHook()
-    printf("[cnfont_v2] Native 'q' edit interception is now OFF.\n")
+    printf("[CNote] Native 'q' edit interception is now OFF.\n")
   )
   when(isCallable('avsSetMenuItemText)
     errset(avsSetMenuItemText('cnV2AvsToggleQ
@@ -2236,7 +2421,7 @@ procedure(cnV2CycleRenderEngine()
     when(isCallable('avsSetMenuItemText)
       errset(avsSetMenuItemText('cnV2AvsEngine lbl))
     )
-    printf("[cnfont_v2] %s (effective: %s).\n"
+    printf("[CNote] %s (effective: %s).\n"
       lbl
       if(eff == 'native then "IC25.1+ Native TrueType" else "Pre-IC25.1 External TTF Vector Overlay"))
     nxt
@@ -2252,33 +2437,33 @@ procedure(cnV2ShowNativeSetupGuide()
     )
     unless(stringp(guide) && strlen(guide) > 0
       guide = buildString(list(
-        "CN Note - IC25.1+ Native TrueType Setup Guide"
+        "CNote - IC25.1+ Native TrueType Setup Guide"
         ""
-        "On Virtuoso IC25.1+, CN Note automatically detects Native TrueType"
+        "On Virtuoso IC25.1+, CNote automatically detects Native TrueType"
         "support (graphic fontsOverrideEnable / fontsOverrideMapping) and"
         "applies a temporary variable-font filter when the session is clean."
         ""
-        "If Virtuoso started with a variable CJK font active, CN Note safely"
+        "If Virtuoso started with a variable CJK font active, CNote safely"
         "falls back to Pre-IC25.1 External TTF Vector Overlay mode."
         "Install a static CJK font (such as Sarasa UI SC Regular / Bold) and"
         "restart Virtuoso with FONTCONFIG_FILE pointing to a reject-VF config"
         "to enable zero-overlay IC25.1+ Native TrueType labels automatically."
       ) "\n")
     )
-    cnV2UiInfoBox("CN Note - Native TTF Setup Guide (IC25.1+)" guide 'cnV2NativeGuideBox)
+    cnV2UiInfoBox("CNote - Native TTF Setup Guide (IC25.1+)" guide 'cnV2NativeGuideBox)
   )
 )
 
 procedure(cnV2HelpText()
   buildString(list(
-    "CN Note - Automatic Compatibility Layer for Chinese Schematic Notes"
+    "CNote - Automatic Compatibility Layer for Chinese Schematic Notes"
     ""
     "Universal Portable Storage + Automatic Version Adaptation:"
     "  - Every note is stored in one portable OA format (invisible 2D hitbox +"
     "    fitted ASCII fallback notice, zero border when unselected, crisp native"
     "    selection highlight when clicked, schCheck -> 0 errors, 0 warnings)."
     "  - On IC25.1+ (when ready): renders multi-font anti-aliased Native TrueType"
-    "    across up to 8 configurable OA font slots (Manage Native TTF Slots),"
+    "    across up to 8 configurable OA font slots (Manage Fonts / TTF Slots),"
     "    auto-falling back per-note to Vector Overlay for custom mid-session TTFs."
     "  - Live borderless yellow cursor-following placement preview during click."
     "  - On IC6.1 / IC23.1 (or fallback): automatically renders the exact same"
@@ -2288,7 +2473,7 @@ procedure(cnV2HelpText()
     "  - Without SKILL loaded: shows clean ASCII fallback notices."
     ""
     "Daily Native Cadence Workflow:"
-    "  Place  : Press Shift+N, N, or Shift+L, then click 'CN Note v2 (Chinese)...'"
+    "  Place  : Press Shift+N, N, or Shift+L, then click 'CNote (Chinese / Unicode)...'"
     "           inside the native Virtuoso Note form (or run cnV2PlaceInteractive())."
     "  Edit   : Click or box-select a note (tight bbox), then press 'q'."
     "  Move   : Press 'm' (stretch/move) or 'Shift+M' (move) on the selected note."
@@ -2316,7 +2501,7 @@ procedure(cnV2BuildLoaderItems()
       list('submenu 'cnV2SettingsSub "Settings"
         list(
           list('cnV2AvsEngine    engLbl "cnV2CycleRenderEngine()")
-          list('cnV2AvsSlots     "Manage Native TTF Slots (8)..." "cnV2OpenSlotManager()")
+          list('cnV2AvsSlots     "Manage Fonts / TTF Slots..." "cnV2OpenSlotManager()")
           list('cnV2AvsToggleBtn btnLbl "cnV2ToggleNoteButton()")
           list('cnV2AvsToggleQ   qLbl   "cnV2ToggleQHook()")
           list('cnV2AvsNativeFrm "Native Virtuoso Form (Fallback)..." "cnV2OpenNativeForm(nil)")
@@ -2334,7 +2519,7 @@ procedure(cnV2RegisterWithLoader()
   when(boundp('avsUnifiedMenuActive) && avsUnifiedMenuActive && isCallable('avsRegisterSkill)
     avsRegisterSkill(list(nil
       'id          'cn_note
-      'label       "CN Note"
+      'label       "CNote"
       'version     "2.2"
       'description "Unified IC25.1+ Native TrueType / Pre-IC25.1 External TTF Chinese notes"
       'itemsFn     'cnV2BuildLoaderItems

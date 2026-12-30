@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a standalone single-file SKILL deliverable (cn_note.il) for CN Note.
+"""Build a standalone single-file SKILL deliverable (cn_note.il) for CNote.
 
 Bundles the split SKILL modules under src/ together with zlib9+base64-embedded
 cn_gui.py and ttf_vectorize.py into a single drop-in SKILL file. At runtime,
@@ -344,9 +344,9 @@ let((thisFile fullPath slashPos dirCandidate defaultDir ver fcnt)
 
   ver = if(isCallable('cnV2GetVersionString) then cnV2GetVersionString() else "unknown")
   fcnt = if(isCallable('cnV2ListFonts) then length(car(errset(cnV2ListFonts()))) else 0)
-  printf("[cnfont_v2] Loaded CN Note single-file bundle (%s -> %s, %d overlay font(s))\\n"
+  printf("[CNote] Loaded CNote single-file bundle (%s -> %s, %d font(s))\\n"
     ver (if isCallable('cnV2CompatModeLabel) then cnV2CompatModeLabel() else "Pre-IC25.1 Vector Overlay") fcnt)
-  printf("[cnfont_v2] Place via Shift+N/N ('CN Note v2' button), select + 'q' to edit, or cnV2Status().\\n")
+  printf("[CNote] Place via Shift+N/N ('CNote (Chinese / Unicode)...' button), select + 'q' to edit, or cnV2Status().\\n")
   t
 )
 '''
@@ -396,7 +396,7 @@ def bundle(src_dir: str, out_path: str) -> None:
 
     header = (
         ";;; ============================================================================\n"
-        ";;; cn_note.il - CN Note (Single-File Drop-In Bundle for Cadence Virtuoso)\n"
+        ";;; cn_note.il - CNote (Single-File Drop-In Bundle for Cadence Virtuoso)\n"
         ";;; ============================================================================\n"
         ";;; Automatic Compatibility Layer for Virtuoso Schematic Chinese Notes:\n"
         ";;;   - Universal OA storage (tight figGroup box + fitted ASCII fallback)\n"
@@ -435,7 +435,7 @@ def bundle(src_dir: str, out_path: str) -> None:
 
 def main() -> int:
     root = os.path.dirname(os.path.abspath(__file__))
-    parser = argparse.ArgumentParser(description="Bundle CN Note into a single SKILL file.")
+    parser = argparse.ArgumentParser(description="Bundle CNote into a single SKILL file.")
     parser.add_argument("--src", default=os.path.join(root, "src"))
     parser.add_argument("--out", default=os.path.join(root, "cn_note.il"))
     args = parser.parse_args()

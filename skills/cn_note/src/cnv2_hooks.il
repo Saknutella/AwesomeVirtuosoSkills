@@ -533,7 +533,7 @@ procedure(cnV2Uninstall()
     when(isCallable('avsMarkSkillDisabled)
       car(errset(avsMarkSkillDisabled("cn_note")))
     )
-    printf("[cnfont_v2] Disabled overlays, hooks, and restored stock fallback label visibility.\n")
+    printf("[CNote] Disabled overlays, hooks, and restored stock fallback label visibility.\n")
     t
   )
 )
