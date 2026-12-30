@@ -9,7 +9,7 @@
 ## 工具列表
 
 <details open>
-<summary><strong>Schematic</strong> &nbsp;<code>2</code></summary>
+<summary><strong>Schematic&amp;Symbols</strong> &nbsp;<code>2</code></summary>
 
 <br>
 
@@ -50,15 +50,6 @@
 
 <details>
 <summary><strong>Layout</strong> &nbsp;<code>0</code></summary>
-
-<br>
-
-*待补充。*
-
-</details>
-
-<details>
-<summary><strong>Symbol</strong> &nbsp;<code>0</code></summary>
 
 <br>
 
