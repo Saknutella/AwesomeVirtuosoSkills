@@ -53,7 +53,11 @@ load("/path/to/AwesomeVirtuosoSkills/skills/property_plus/property_plus.il")
   - **未修改零脏标记**：仅查看属性未做改动时，切换自动走 `hiFormCancel`，不增加 `modifiedCounter` 脏计数。
   - **可选无落盘内存同步模式（`Auto-Sync [OFF]`）**：切换时不写入数据库，仅在内存中把双方共有字段的当前值直接同步到目标窗口。
 
-### 2. 全场景工程兼容性与安全保障
+### 2. 传统 2D `q` 属性窗口自适应拉伸重排（告别右侧大片空白）
+- **根因解决**：Virtuoso 原生 `Edit Object Properties`（`schObjPropForm`）是早期无 `fieldAttachments` 的绝对坐标 `twoDForm`（硬编码 `488px`/`518px` 宽度），直接拉宽窗口时右侧全是空白灰区、长表达式/文件路径依然挤在窄框里。
+- **实时弹性重排（`Auto-Reflow 'q' on Resize [ON]`，默认开启）**：拉宽 `q` 窗口时自动等宽拉伸各分组框、CDF 参数输入框、User Property 的 Master/Local 双列（50/50 平分）、Note Text 多行文本框、文件路径框、导线 Net Name/Point List 及 System 引脚列表，同时把 `Display` 列和 `Property+` 按钮平滑贴齐右边缘；切换 `Show: system / user / CDF` 或切选对象时自动跟踪纵坐标，关闭窗口即自动停表（零后台开销）。
+
+### 3. 全场景工程兼容性与安全保障
 - **同类型多选批量应用与 `Apply To` 双向同步**：
   - 当选中 **2 个及以上完全同类型的对象**（如多个注释文字、多个器件、多个引脚、多条导线或多个同类图形；严格区分 `pin` 与 `inst`、`wireLabel` 与 `label`、`wire` 与 `line`）时，`Property+` 顶栏自动出现与标准 `q` 双向同步的 **`Apply To`** 下拉框（`only current` / `all selected (N)`）。
   - 处于 `all selected (N)` 时，无论点击 **`OK`**、**`Apply`** 还是 **`Standard Q`**，均会精确比对本次实际改动的属性与 DB 属性增量，仅将改动项批量同步给全部选中同类对象（如批量给文字通过 `layer` 改色、统一改 `height`/`font`/`orient`/`isDrafted`/`isOverbar`；批量旋转器件 `orient`、批量增删改 DB `Properties`），自动跳过 `xy`/`bBox`/`points`/器件 `Name` 等独有属性且保留未改动项。
@@ -74,6 +78,7 @@ load("/path/to/AwesomeVirtuosoSkills/skills/property_plus/property_plus.il")
 | `Open Property+ (Selected / CellView)` | 对当前选中对象（或空选时的 CellView）直接打开带 `Standard Q` 切换按钮的 `Property+`。 |
 | `Settings → Auto-Sync Edits on Switch [ON/OFF]` | 切换原位同步模式：自动提交同步全部设置（默认 `ON`）或仅内存同步共有字段（`OFF`）。 |
 | `Settings → Default 'q' Target [Standard Q / Property+]` | 设置按 `q` 默认先打开标准属性窗口（默认）还是直接打开 `Property+`。 |
+| `Settings → Auto-Reflow 'q' on Resize [ON/OFF]` | 拉宽老式 2D `q` 窗口时自动弹性拉伸输入框与分组框（默认 `ON`）。 |
 | `Settings → Refresh Hooks / Button` | 幂等刷新内嵌按钮与 `<Key>q` 挂钩。 |
 | `Settings → Status...` | 查看当前加载模式、默认行为与挂载状态。 |
 | `Settings → Disable This Skill` | 一键无痕卸载所有内嵌按钮、还原 `_mapCB` 与快捷键（支持 `Manage Skills [ON]/[OFF]` 实时启停）。 |

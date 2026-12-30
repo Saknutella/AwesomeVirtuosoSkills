@@ -53,7 +53,11 @@ load("/path/to/AwesomeVirtuosoSkills/skills/property_plus/property_plus.il")
   - **Zero-Dirty Untouched Switch**: If you only inspect properties without editing anything, switching uses `hiFormCancel` — leaving `modifiedCounter` untouched.
   - **Optional Non-Commit Mode (`Auto-Sync [OFF]`)**: Cancels the source dialog without writing to the database and transfers common field values directly in memory between both dialogs.
 
-### 2. Full Virtuoso Workflow Safety
+### 2. Responsive 2D Auto-Reflow for Legacy `Edit Object Properties`
+- **Fixes Virtuoso's Fixed-Width 2D Form**: Stock `Edit Object Properties` (`schObjPropForm`) is a legacy `twoDForm` with hardcoded 488 px / 518 px coordinates and no `fieldAttachments`, so dragging the window wider normally leaves dead grey space on the right.
+- **Automatic Edge-to-Edge Reflow (`Auto-Reflow 'q' on Resize [ON]`, default)**: When you drag `Edit Object Properties` wider, `Property+` dynamically stretches group frames, CDF parameter value boxes, User Property Master/Local columns (50/50 split), Note Text (`mlText`), file path inputs, wire Net Name / Point List, and System pin listboxes while right-pinning the `Display` column and `Property+` button — with live vertical tracking across `Show: system / user / CDF` toggles and **0% idle CPU** (watcher stops automatically the instant the dialog closes).
+
+### 3. Full Virtuoso Workflow Safety
 - **Homogeneous Multi-Select Batch Apply & `Apply To` Sync**:
   - When **2 or more objects of the exact same type** are selected (e.g., multiple note labels, multiple instances, multiple pins, multiple wires, or multiple shapes of the same kind — strictly distinguishing `pin` vs `inst`, `wireLabel` vs `label`, `wire` vs `line`), `Property+` automatically adds an **`Apply To`** selector (`only current` / `all selected (N)`) in its top bar, **bidirectionally synced** with `Edit Object Properties`'s `Apply To` dropdown.
   - With `all selected (N)` active, clicking **`OK`**, **`Apply`**, or **`Standard Q`** computes the exact before/after delta on the focused object and propagates **only the modified batch-safe attributes** (e.g., label `layer`/color, `height`, `font`, `orient`, `justify`, `isDrafted`, `isOverbar`, `labelType`; shape `layer`; instance `orient`, `purpose`, `status`, pCell `mag`) and added/modified/deleted DB properties to all selected peers — while keeping unique per-object attributes (`xy`, `bBox`, `points`, instance `Name`, untouched labels/CDF values) intact.
@@ -74,6 +78,7 @@ load("/path/to/AwesomeVirtuosoSkills/skills/property_plus/property_plus.il")
 | `Open Property+ (Selected / CellView)` | Opens `geQuerySelSet()` directly for the current selection (or CellView if empty), with the `Standard Q` button injected. |
 | `Settings → Auto-Sync Edits on Switch [ON/OFF]` | Toggle automatic apply-and-sync on switch (default `ON`) vs. memory-only shared field transfer (`OFF`). |
 | `Settings → Default 'q' Target [Standard Q / Property+]` | Choose whether pressing `q` opens `Standard Q` first (default) or `Property+` directly. |
+| `Settings → Auto-Reflow 'q' on Resize [ON/OFF]` | Dynamically stretch legacy 2D `Edit Object Properties` fields/frames when widened (default `ON`). |
 | `Settings → Refresh Hooks / Button` | Idempotently re-syncs the injected button and `<Key>q` hook. |
 | `Settings → Status...` | Displays current configuration, active hooks, and selection state. |
 | `Settings → Disable This Skill` | Cleanly removes all injected buttons, restores `_mapCB`, and unregisters hooks (`Manage Skills [ON]/[OFF]` compatible). |

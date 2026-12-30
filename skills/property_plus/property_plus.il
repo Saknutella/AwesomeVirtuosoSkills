@@ -35,6 +35,11 @@ unless(boundp('propPlusDefaultMode)
   propPlusDefaultMode = "standard"
 )
 
+unless(boundp('propPlusAutoReflow)
+  ;; t = dynamically stretch legacy 2D schObjPropForm fields/frames when widened
+  propPlusAutoReflow = t
+)
+
 unless(boundp('propPlusState) && listp(propPlusState)
   propPlusState = list(nil
     'installed          nil
@@ -51,6 +56,13 @@ unless(boundp('propPlusState) && listp(propPlusState)
     'origMenuTrigs      nil
     'bindkeysSaved      nil
     'origBindKeys       nil
+    'reflowTimerActive  nil
+    'reflowLastFields   nil
+    'reflowLastObjId    nil
+    'reflowBaseW        nil
+    'reflowBaseMap      nil
+    'reflowFldMap       nil
+    'reflowLastDelta    0
   )
 )
 
@@ -595,10 +607,13 @@ procedure(propPlusSyncSchBtnPos()
     )
     ;; Normal: top-right inside objFrame aligned with Apply To cyclic fields.
     ;; Below VPWL: cleanly underneath Visual PWL Editor button (296:26 164:28).
-    coords = if(wantMode == 'belowVpwl then
-      list(368:56 92:23)
-    else
-      list(384:12 92:25)
+    let((d)
+      d = if(propPlusAutoReflow && fixp(s->reflowLastDelta) && s->reflowLastDelta > 0 then s->reflowLastDelta else 0)
+      coords = if(wantMode == 'belowVpwl then
+        list((368 + d):56 92:23)
+      else
+        list((384 + d):12 92:25)
+      )
     )
     btn = hiCreateButton(
       ?name       'propPlusBtn
@@ -655,9 +670,11 @@ procedure(propPlusUnhookSchMapCB()
 procedure(propPlusOnSchMap()
   when(propPlusState->installed
     propPlusSyncSchBtnPos()
+    propPlusReflowSchFormNow()
+    propPlusStartResizeWatcher()
     ;; Deferred re-check catches late CDF formInitProc buttons (e.g. VPWL)
     when(isCallable('hiRegTimer)
-      errset(hiRegTimer("propPlusSyncSchBtnPos()" 1))
+      errset(hiRegTimer("propPlusReflowSchFormNow()" 1))
     )
   )
   t
@@ -669,10 +686,340 @@ procedure(propPlusEnsureSchFormButton()
          boundp('schObjPropForm) && (f = schObjPropForm) && type(f) == 'formStruct
       propPlusHookSchMapCB(f)
       propPlusSyncSchBtnPos()
+      when(car(errset(hiIsFormDisplayed(f)))
+        propPlusReflowSchFormNow()
+        propPlusStartResizeWatcher()
+      )
     )
     t
   )
 )
+
+;; ----------------------------------------------------------------------------
+;; 5b. Responsive 2D Auto-Reflow Engine for Legacy schObjPropForm
+;; ----------------------------------------------------------------------------
+;; Cadence's Edit Object Properties (schObjPropForm) is a legacy twoDForm
+;; without fieldAttachments, so dragging the dialog wider leaves dead grey
+;; space on the right. This engine captures each field's baseline 2D geometry
+;; when the form populates and smoothly stretches frames, input boxes, lists,
+;; and headers while right-pinning the Display column and Property+ button.
+
+procedure(propPlusEndsWithP(str suffix)
+  let((n m)
+    and(
+      stringp(str)
+      stringp(suffix)
+      (n = strlen(str)) >= (m = strlen(suffix))
+      m > 0
+      substring(str n - m + 1 m) == suffix
+    )
+  )
+)
+
+procedure(propPlusCaptureSchBaseline(f)
+  let((s oldBase oldFlds tbl flds fld info fi baseW frameW)
+    s = propPlusState
+    oldBase = if(tablep(s->reflowBaseMap) then s->reflowBaseMap else nil)
+    oldFlds = if(tablep(s->reflowFldMap) then s->reflowFldMap else nil)
+    tbl = makeTable('propPlusSchBase nil)
+    flds = makeTable('propPlusSchFlds nil)
+    baseW = 488
+    when(f && type(f) == 'formStruct && isCallable('hiGetFieldInfo)
+      foreach(fn f->fieldList
+        unless(fn == 'propPlusBtn || fn == 'vpwlVisPropBtn
+          fld = get(f fn)
+          when(fld
+            flds[fn] = fld
+            ;; If this exact widget survived from the previous selection (e.g. objFrame
+            ;; reused across Instance -> Wire while stretched), preserve its unstretched
+            ;; baseline instead of reading the stretched width as the new baseline!
+            info = car(errset(hiGetFieldInfo(f fn)))
+            when(listp(info) && length(info) >= 2 && listp(car(info)) && listp(cadr(info))
+              if(oldBase && oldFlds && eq(oldFlds[fn] fld) && oldBase[fn] then
+                ;; Preserve unstretched horizontal (ox, ow, opw), but ALWAYS track
+                ;; Cadence's live vertical (curY, curH) so Show: system/user/CDF
+                ;; or tvpairs vertical shifts never drift!
+                let((ob curY curH oldOx oldOw oldOpw)
+                  ob = oldBase[fn]
+                  curY = cadar(info)
+                  curH = cadadr(info)
+                  oldOx = caar(ob)
+                  oldOw = caadr(ob)
+                  oldOpw = if(length(ob) >= 3 && numberp(caddr(ob)) then caddr(ob) else nil)
+                  tbl[fn] = if(oldOpw then
+                    list(list(oldOx curY) list(oldOw curH) oldOpw)
+                  else
+                    list(list(oldOx curY) list(oldOw curH))
+                  )
+                )
+              else
+                tbl[fn] = info
+              )
+            )
+          )
+        )
+      )
+      ;; Derive true unstretched baseline width from a freshly-built section frame
+      ;; (basic_frame / param_frame / prop_frame) when available, else objFrame.
+      fi = or(
+        (tbl['basic_frame] && !(oldFlds && eq(oldFlds['basic_frame] flds['basic_frame])) && tbl['basic_frame])
+        (tbl['param_frame] && !(oldFlds && eq(oldFlds['param_frame] flds['param_frame])) && tbl['param_frame])
+        (tbl['prop_frame]  && !(oldFlds && eq(oldFlds['prop_frame]  flds['prop_frame]))  && tbl['prop_frame])
+        tbl['basic_frame]
+        tbl['objFrame]
+      )
+      when(fi
+        baseW = caar(fi) + caadr(fi)
+      )
+      ;; Sync objFrame's baseline width with the current object's section width
+      ;; (e.g. 516 for note text vs 486 for instance/wire/pin) while keeping its height!
+      when(tbl['objFrame] && fi
+        frameW = caadr(fi)
+        tbl['objFrame] = list(car(tbl['objFrame]) list(frameW cadadr(tbl['objFrame])))
+      )
+    )
+    s->reflowBaseMap = tbl
+    s->reflowFldMap = flds
+    s->reflowBaseW = baseW
+    s->reflowLastFields = copy(f->fieldList)
+    s->reflowLastObjId = f~>objId
+    s->reflowLastDelta = -1
+    t
+  )
+)
+
+procedure(propPlusApplySchReflow(f delta)
+  prog((s tbl baseW d halfD fn fld info ox oy ow oh opw ftype nm
+        rightPinList rightColX targetW gap reclaim newX newW btnX btnY)
+    s = propPlusState
+    unless(f && type(f) == 'formStruct && tablep(s->reflowBaseMap) &&
+           isCallable('hiResizeField) && isCallable('hiMoveField)
+      return(nil)
+    )
+    tbl = s->reflowBaseMap
+    baseW = if(fixp(s->reflowBaseW) && s->reflowBaseW > 200 then s->reflowBaseW else 488)
+    d = if(fixp(delta) && delta > 0 then delta else 0)
+    halfD = d / 2
+    rightColX = baseW - 95
+
+    ;; Pass 1: Identify right-pinned fields (Display column *_dsp & headers)
+    rightPinList = nil
+    foreach(fn f->fieldList
+      info = tbl[fn]
+      when(info
+        ox = caar(info)
+        nm = symbolToString(fn)
+        when(or(
+               propPlusEndsWithP(nm "_dsp")
+               member(fn '(displayBHeader displayXHeader displayPHeader displaySHeader))
+             ) && ox >= rightColX - 40
+          rightPinList = cons(fn rightPinList)
+        )
+      )
+    )
+
+    ;; Pass 2: Reflow every baseline-tracked field safely with zero overlap
+    foreach(fn f->fieldList
+      info = tbl[fn]
+      fld = get(f fn)
+      when(info && fld
+        ox = caar(info)
+        oy = cadar(info)
+        ow = caadr(info)
+        oh = cadadr(info)
+        opw = if(length(info) >= 3 && numberp(caddr(info)) then caddr(info) else nil)
+        ftype = fld->fieldType
+        nm = symbolToString(fn)
+
+        cond(
+          ;; 1. Group frames: stretch full width
+          (ftype == 'frame
+            errset(hiResizeField(f fn list(ow + d oh)))
+          )
+
+          ;; 2. Right-pinned Display column (*_dsp & Display headers)
+          (member(fn rightPinList)
+            errset(hiMoveField(f fn list(ox + d oy)))
+          )
+
+          ;; 3. User Property Master/Local column headers (split 50/50)
+          (fn == 'masterLabel
+            errset(hiResizeField(f fn list(ow + halfD oh)))
+          )
+          (fn == 'localLabel
+            errset(hiMoveField(f fn list(ox + halfD oy)))
+            errset(hiResizeField(f fn list(ow + (d - halfD) oh)))
+          )
+
+          ;; 4. Centered Value column headers (Basic / CDF)
+          (member(fn '(valueBLabel valueXLabel))
+            errset(hiResizeField(f fn list(ow + d oh)))
+          )
+
+          ;; 5. System Aux ListBox (compList)
+          (ftype == 'listB
+            errset(hiResizeField(f fn list(ow + d oh)))
+          )
+
+          ;; 6. User Property Master Value (*@mcv) -> stretch left half
+          (ftype == 'string && propPlusEndsWithP(nm "@mcv")
+            errset(hiResizeField(f fn list(ow + halfD oh)))
+          )
+
+          ;; 7. User Property Local Value (paired with <name>@mcv on same row)
+          (member(ftype '(string int float)) &&
+           tbl[stringToSymbol(strcat(nm "@mcv"))] != nil
+            errset(hiMoveField(f fn list(ox + halfD oy)))
+            errset(hiResizeField(f fn list(ow + (d - halfD) oh)))
+          )
+
+          ;; 8. Stretchy input fields (string, mlText, combo, int, float, point)
+          ;; Keep compact numeric fields without a right Display column (e.g. labelHeight) neat.
+          (member(ftype '(string mlText combo int float point pointList)) && fn != 'labelHeight
+            let((hasBlocker hasDspOnRow dspX)
+              hasBlocker = nil
+              hasDspOnRow = nil
+              dspX = nil
+              foreach(otherFn f->fieldList
+                when(otherFn != fn
+                  let((oInfo oFld oX oY)
+                    oInfo = tbl[otherFn]
+                    oFld = get(f otherFn)
+                    when(oInfo && oFld && !member(oFld->fieldType '(frame labelOnly))
+                      oX = caar(oInfo)
+                      oY = cadar(oInfo)
+                      when(abs(oY - oy) < 12 && oX > ox
+                        if(member(otherFn rightPinList) then
+                          hasDspOnRow = t
+                          dspX = oX
+                        else
+                          hasBlocker = t
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+              unless(hasBlocker
+                ;; Reclaim unused CDF gap before *_dsp when stretched so
+                ;; CDF Value boxes align flush with Basic/User Value boxes
+                reclaim = 0
+                when(d > 0 && hasDspOnRow && dspX
+                  gap = dspX - (ox + ow)
+                  when(gap > 10
+                    reclaim = min(d gap - 8)
+                  )
+                )
+                newW = ow + d + reclaim
+                ;; Keep safely inside form's right margin
+                when(!hasDspOnRow && (ox + newW) > (baseW + d - 10)
+                  newW = max(ow (baseW + d - 10 - ox))
+                )
+                if(opw then
+                  errset(hiResizeField(f fn list(newW oh opw)))
+                else
+                  errset(hiResizeField(f fn list(newW oh)))
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+
+    ;; Keep Property+ button smoothly pinned to the right edge of objFrame
+    when(get(f 'propPlusBtn) && member('propPlusBtn f->fieldList)
+      if(s->schBtnMode == 'belowVpwl then
+        btnX = 368 + d
+        btnY = 56
+      else
+        btnX = 384 + d
+        btnY = 12
+      )
+      errset(hiMoveField(f 'propPlusBtn list(btnX btnY)))
+    )
+
+    s->reflowLastDelta = d
+    return(t)
+  )
+)
+
+procedure(propPlusComputeSchDelta(f)
+  let((s sz curW curH baseW maxY scrollRes targetW)
+    s = propPlusState
+    sz = car(errset(hiGetFormSize(f)))
+    if(listp(sz) && numberp(car(sz)) && numberp(cadr(sz)) then
+      curW = fix(car(sz))
+      curH = fix(cadr(sz))
+      baseW = if(fixp(s->reflowBaseW) && s->reflowBaseW > 200 then s->reflowBaseW else 488)
+      maxY = if(numberp(f->_maxYExtent) then fix(f->_maxYExtent) else 0)
+      scrollRes = if(maxY > curH - 50 then 18 else 2)
+      targetW = curW - scrollRes
+      max(0 targetW - baseW)
+    else
+      0
+    )
+  )
+)
+
+procedure(propPlusReflowSchFormNow(@optional forceReset)
+  prog((s f fieldsChanged newDelta)
+    s = propPlusState
+    unless(boundp('schObjPropForm) && (f = schObjPropForm) && type(f) == 'formStruct &&
+           car(errset(hiIsFormDisplayed(f)))
+      return(nil)
+    )
+    ;; Keep VPWL coexistence position synced on live selection switch too!
+    when(s->installed
+      propPlusSyncSchBtnPos()
+    )
+    fieldsChanged = or(
+      null(tablep(s->reflowBaseMap))
+      s->reflowLastObjId != f~>objId
+      !equal(f->fieldList s->reflowLastFields)
+    )
+    when(fieldsChanged
+      propPlusCaptureSchBaseline(f)
+    )
+    newDelta = if(forceReset || !propPlusAutoReflow then 0 else propPlusComputeSchDelta(f))
+    when(fieldsChanged || newDelta != s->reflowLastDelta
+      propPlusApplySchReflow(f newDelta)
+    )
+    return(t)
+  )
+)
+
+procedure(propPlusStartResizeWatcher()
+  let((s)
+    s = propPlusState
+    when(s->installed && propPlusAutoReflow && propPlusUiReadyP() &&
+         isCallable('hiRegTimer) && !s->reflowTimerActive
+      s->reflowTimerActive = t
+      errset(hiRegTimer("propPlusResizeTick()" 2))
+    )
+    t
+  )
+)
+
+procedure(propPlusResizeTick()
+  let((s f)
+    s = propPlusState
+    if(!s->installed || !propPlusAutoReflow ||
+       !(boundp('schObjPropForm) && (f = schObjPropForm) &&
+         type(f) == 'formStruct && car(errset(hiIsFormDisplayed(f)))) then
+      s->reflowTimerActive = nil
+    else
+      errset(propPlusReflowSchFormNow())
+      if(s->installed && propPlusAutoReflow && isCallable('hiRegTimer) then
+        errset(hiRegTimer("propPlusResizeTick()" 2))
+      else
+        s->reflowTimerActive = nil
+      )
+    )
+    t
+  )
+)
+
 
 ;; ----------------------------------------------------------------------------
 ;; 6. Property+ (_peForm*) Button, Scope Bar, Done Wrapper & Teardown
@@ -1388,14 +1735,17 @@ procedure(propPlusStandaloneQ()
 ;; ----------------------------------------------------------------------------
 
 procedure(propPlusSyncMenuLabels()
-  let((syncLbl modeLbl items)
+  let((syncLbl modeLbl reflowLbl items)
     syncLbl = sprintf(nil "Auto-Sync Edits on Switch [%s]"
       if(propPlusAutoSync then "ON" else "OFF"))
     modeLbl = sprintf(nil "Default 'q' Target [%s]"
       if(propPlusDefaultMode == "property_plus" then "Property+" else "Standard Q"))
+    reflowLbl = sprintf(nil "Auto-Reflow 'q' on Resize [%s]"
+      if(propPlusAutoReflow then "ON" else "OFF"))
     when(isCallable('avsSetMenuItemText)
       errset(avsSetMenuItemText('propPlusItemAutoSync syncLbl))
       errset(avsSetMenuItemText('propPlusItemDefMode modeLbl))
+      errset(avsSetMenuItemText('propPlusItemReflow reflowLbl))
     )
     when(!propPlusState->useAvsMenu && boundp('propPlusMenu) && propPlusMenu &&
          isCallable('hiGetMenuItems) && isCallable('hiSetMenuItemText)
@@ -1406,9 +1756,28 @@ procedure(propPlusSyncMenuLabels()
       when(listp(items) && member('propPlusItemDefMode items)
         errset(hiSetMenuItemText(propPlusMenu 'propPlusItemDefMode modeLbl))
       )
+      when(listp(items) && member('propPlusItemReflow items)
+        errset(hiSetMenuItemText(propPlusMenu 'propPlusItemReflow reflowLbl))
+      )
     )
     t
   )
+)
+
+procedure(propPlusToggleAutoReflow()
+  propPlusAutoReflow = !propPlusAutoReflow
+  propPlusSyncMenuLabels()
+  if(propPlusAutoReflow then
+    propPlusReflowSchFormNow()
+    propPlusStartResizeWatcher()
+  else
+    propPlusState->reflowTimerActive = nil
+    propPlusReflowSchFormNow(t)
+  )
+  printf("Property+: Auto-Reflow 'q' on Resize is now %s.
+"
+    if(propPlusAutoReflow then "ON" else "OFF"))
+  propPlusAutoReflow
 )
 
 procedure(propPlusToggleAutoSync()
@@ -1454,12 +1823,13 @@ procedure(propPlusStatusText()
       0
     )
     lines = list(
-      "Property+ (v1.1) - Status"
+      "Property+ (v1.2) - Status"
       ""
       sprintf(nil "Installed             : %s" if(propPlusState->installed then "YES" else "NO"))
       sprintf(nil "Loader Mode           : %s" if(propPlusState->useAvsMenu then "AwesomeSkills Unified" else "Standalone"))
       sprintf(nil "Default 'q' Target    : %s" if(propPlusDefaultMode == "property_plus" then "Property+" else "Standard Q"))
       sprintf(nil "Auto-Sync on Switch   : %s" if(propPlusAutoSync then "ON (apply/sync in-place)" else "OFF (memory field transfer)"))
+      sprintf(nil "Auto-Reflow on Resize : %s" if(propPlusAutoReflow then "ON (responsive 2D stretch)" else "OFF"))
       sprintf(nil "Standard Q Button     : %s" if(schReady then "Injected on schObjPropForm" else "Armed (injects on first 'q')"))
       sprintf(nil "Open Property+ Forms  : %d" peOpen)
       sprintf(nil "Current Selection     : %d object(s)%s"
@@ -1490,7 +1860,7 @@ procedure(propPlusShowStatus()
 
 procedure(propPlusHelpText()
   buildString(list(
-    "Property+ (v1.1)"
+    "Property+ (v1.2)"
     ""
     "Embeds Cadence Virtuoso's hidden raw property editor (geQuerySelSet())"
     "directly inside the standard Schematic / Symbol 'q' dialog with seamless"
@@ -1514,6 +1884,11 @@ procedure(propPlusHelpText()
     "  - Mixed-type selections strictly stay single-object (batch disabled)."
     "  - Only edited batch-safe attributes and DB properties propagate on"
     "    OK / Apply / Standard Q; unique fields (xy, bBox, Name) stay intact."
+    ""
+    "Responsive Resize Reflow:"
+    "  - Dragging Edit Object Properties wider automatically stretches frames,"
+    "    CDF / User Property / Basic / Note Text input boxes and right-pins"
+    "    the Display column (fixes Virtuoso's legacy fixed-width 2D form)."
     ""
     "Tips:"
     "  - Works in Schematic, Symbol, Edit-In-Place (EIP), and Read-Only views."
@@ -1546,11 +1921,13 @@ procedure(propPlusShowHelp()
 ;; ----------------------------------------------------------------------------
 
 procedure(propPlusUnifiedMenuItems()
-  let((syncLbl modeLbl)
+  let((syncLbl modeLbl reflowLbl)
     syncLbl = sprintf(nil "Auto-Sync Edits on Switch [%s]"
       if(propPlusAutoSync then "ON" else "OFF"))
     modeLbl = sprintf(nil "Default 'q' Target [%s]"
       if(propPlusDefaultMode == "property_plus" then "Property+" else "Standard Q"))
+    reflowLbl = sprintf(nil "Auto-Reflow 'q' on Resize [%s]"
+      if(propPlusAutoReflow then "ON" else "OFF"))
     list(
       list('propPlusItemOpen "Open Property+ (Selected / CellView)" "propPlusOpen()")
       'sep
@@ -1558,6 +1935,7 @@ procedure(propPlusUnifiedMenuItems()
         list(
           list('propPlusItemAutoSync syncLbl "propPlusToggleAutoSync()")
           list('propPlusItemDefMode  modeLbl "propPlusToggleDefaultMode()")
+          list('propPlusItemReflow   reflowLbl "propPlusToggleAutoReflow()")
           list('propPlusItemRefresh  "Refresh Hooks / Button" "propPlusRefresh()")
           list('propPlusItemStatus   "Status..." "propPlusShowStatus()")
           'sep
@@ -1586,6 +1964,7 @@ procedure(propPlusEnsureStandaloneMenu()
       hiCreateSeparatorMenuItem(?name 'propPlusSep1)
       hiCreateMenuItem(?name 'propPlusItemAutoSync ?itemText syncLbl ?callback "propPlusToggleAutoSync()")
       hiCreateMenuItem(?name 'propPlusItemDefMode  ?itemText modeLbl ?callback "propPlusToggleDefaultMode()")
+      hiCreateMenuItem(?name 'propPlusItemReflow   ?itemText sprintf(nil "Auto-Reflow 'q' on Resize [%s]" if(propPlusAutoReflow then "ON" else "OFF")) ?callback "propPlusToggleAutoReflow()")
       hiCreateMenuItem(?name 'propPlusItemRefresh  ?itemText "Refresh Hooks / Button" ?callback "propPlusRefresh()")
       hiCreateMenuItem(?name 'propPlusItemStatus   ?itemText "Status..." ?callback "propPlusShowStatus()")
       hiCreateSeparatorMenuItem(?name 'propPlusSep2)
@@ -1701,7 +2080,7 @@ procedure(propPlusInstall()
       avsRegisterSkill(list(nil
         'id          'property_plus
         'label       "Property+"
-        'version     "1.1"
+        'version     "1.2"
         'description "In-place geQuerySelSet() toggle inside standard 'q' properties"
         'itemsFn     'propPlusUnifiedMenuItems
         'enableFn    'propPlusEnable
@@ -1807,6 +2186,16 @@ procedure(propPlusDisable()
     s->switching = nil
     s->pendingToPe = nil
     s->pendingToSch = nil
+    s->reflowTimerActive = nil
+    when(boundp('schObjPropForm) && schObjPropForm && type(schObjPropForm) == 'formStruct &&
+         car(errset(hiIsFormDisplayed(schObjPropForm))) && s->reflowLastDelta && s->reflowLastDelta > 0
+      propPlusApplySchReflow(schObjPropForm 0)
+    )
+    s->reflowBaseMap = nil
+    s->reflowFldMap = nil
+    s->reflowLastFields = nil
+    s->reflowLastObjId = nil
+    s->reflowLastDelta = 0
     propPlusUnhookSchMapCB()
     propPlusStripPeButtons()
     when(s->useAvsQ && isCallable('avsUnregisterQHandler)
