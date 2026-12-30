@@ -38,7 +38,7 @@
       </a>
     </td>
     <td valign="top">
-      <b><a href="skills/cn_note/README.zh-CN.md">CN Note</a></b> &nbsp;<img src="https://img.shields.io/badge/tested%20on-IC%2025.1-2ea44f?style=flat" alt="tested on IC 25.1" align="absmiddle"><br><br>
+      <b><a href="skills/cn_note/README.zh-CN.md">CN Note</a></b> &nbsp;<img src="https://img.shields.io/badge/compat-IC%206.1%2B%20%2F%2023.1%20%2F%2025.1%2B-0969da?style=flat" alt="compat IC 6.1+ / 23.1 / 25.1+" align="absmiddle"> <img src="https://img.shields.io/badge/tested%20on-IC%2025.1-2ea44f?style=flat" alt="tested on IC 25.1" align="absmiddle"><br><br>
       兼容 IC6.1 / IC23.1 / IC25.1+ 的纯 SKILL 外置 TTF 原理图中文注释插件——支持原生 <code>Shift+N</code>/<code>N</code> 表单一键跳转、可选边框配合原生 <code>q</code>/<code>m</code>/<code>c</code>/<code>Del</code>/<code>u</code> 操作、真 UTF-8 GTK3/Tkinter 编辑器、系统字体自动发现，未加载插件时自动显示零报错 ASCII 回退提示。<br><br>
       <a href="skills/cn_note/README.zh-CN.md">详细文档</a> &middot;
       <a href="skills/cn_note/cn_note.il"><code>cn_note.il</code></a>

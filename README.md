@@ -38,7 +38,7 @@
       </a>
     </td>
     <td valign="top">
-      <b><a href="skills/cn_note/README.md">CN Note</a></b> &nbsp;<img src="https://img.shields.io/badge/tested%20on-IC%2025.1-2ea44f?style=flat" alt="tested on IC 25.1" align="absmiddle"><br><br>
+      <b><a href="skills/cn_note/README.md">CN Note</a></b> &nbsp;<img src="https://img.shields.io/badge/compat-IC%206.1%2B%20%2F%2023.1%20%2F%2025.1%2B-0969da?style=flat" alt="compat IC 6.1+ / 23.1 / 25.1+" align="absmiddle"> <img src="https://img.shields.io/badge/tested%20on-IC%2025.1-2ea44f?style=flat" alt="tested on IC 25.1" align="absmiddle"><br><br>
       Pre-IC25.1 compatible pure-SKILL external TTF Chinese schematic annotation plugin — native <code>Shift+N</code>/<code>N</code> jump button, selectable bounding boxes with native <code>q</code>/<code>m</code>/<code>c</code>/<code>Del</code>/<code>u</code>, UTF-8 GTK3/Tkinter editor, dynamic CJK font discovery, and <code>schCheck</code>-clean ASCII fallback notices when loaded without SKILL.<br><br>
       <a href="skills/cn_note/README.md">Docs</a> &middot;
       <a href="skills/cn_note/cn_note.il"><code>cn_note.il</code></a>
