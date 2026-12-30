@@ -174,7 +174,7 @@ procedure(avsIsSchematicWindow(win)
       or(
         member(vt '("schematic" "schematicSymbol" "schematicXL"
                     "artist-schematic" "explorer-schematic" "maestro-schematic"))
-        member(app '("Schematics" "Schematics XL" "Schematics_XL"))
+        member(app '("Schematics" "Schematics XL" "Schematics_XL" "Symbol" "Symbol XL"))
       )
     )
   )
@@ -223,7 +223,7 @@ procedure(avsQBindKeyPrefixes()
     if(isCallable('hiGetBindKeyPrefixList) then
       raw = car(errset(hiGetBindKeyPrefixList()))
       trimmed = mapcar('avsTrim setof(p raw stringp(p)))
-      prefixes = setof(c '("Schematics" "Schematics XL" "Schematics_XL") member(c trimmed))
+      prefixes = setof(c '("Schematics" "Schematics XL" "Schematics_XL" "Symbol" "Symbol XL") member(c trimmed))
     else
       prefixes = '("Schematics")
     )
@@ -1261,6 +1261,13 @@ let((selfPath parts dir entry rec enabledCnt)
       'path           "skills/cn_note/cn_note.il"
       'defaultEnabled t
       'description    "Unified IC25.1+ Native TrueType / Pre-IC25.1 External TTF Chinese notes"
+    )
+    list(nil
+      'id             'property_plus
+      'label          "Property+"
+      'path           "skills/property_plus/property_plus.il"
+      'defaultEnabled t
+      'description    "In-place geQuerySelSet() toggle inside standard 'q' properties"
     )
   )
 

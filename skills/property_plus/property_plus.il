@@ -1,0 +1,1441 @@
+;; ============================================================================
+;; Property+ - Seamless In-Place geQuerySelSet() Bridge for Virtuoso 'q'
+;; ============================================================================
+;; Embeds Cadence Virtuoso's hidden raw property editor (geQuerySelSet()) right
+;; inside the standard Schematic / Symbol Edit Object Properties ('q') dialog
+;; with one-click bidirectional in-place switching and unified state sync.
+;;
+;; Use cases:
+;;   - Remap label / note / shape colors via layer-purpose pair (LPP)
+;;   - Edit hidden low-level attributes (orient, xy, mag, labelType, bBox,
+;;     purpose, status, raw DB properties) on labels, instances, wires, pins,
+;;     shapes, symbols, Edit-In-Place sub-cells, and CellViews (empty sel)
+;;   - Switch freely between Standard Q and Property+ in-place with zero drift
+;;
+;; Compatible with Cadence Virtuoso IC6.1+ / IC23.1 / IC25.1+ / IC26.1.
+;; Standalone-loadable OR unified under AwesomeVirtuosoSkills/loader.il.
+;;
+;; Load:      load("/path/to/property_plus.il")
+;; Uninstall: propPlusUninstall()
+;; ============================================================================
+
+;; ----------------------------------------------------------------------------
+;; 1. Reload-safe Configuration & Global State
+;; ----------------------------------------------------------------------------
+
+unless(boundp('propPlusAutoSync)
+  propPlusAutoSync = t
+)
+
+unless(boundp('propPlusDefaultMode)
+  ;; "standard" = 'q' opens regular Edit Object Properties with Property+ button
+  ;; "property_plus" = 'q' opens Property+ (geQuerySelSet) directly with Standard Q button
+  propPlusDefaultMode = "standard"
+)
+
+unless(boundp('propPlusState) && listp(propPlusState)
+  propPlusState = list(nil
+    'installed          nil
+    'useAvsMenu         nil
+    'useAvsQ            nil
+    'switching          nil
+    'schBtnMode         nil
+    'schMapHooked       nil
+    'origSchMapCB       nil
+    'pendingToPe        nil
+    'pendingToSch       nil
+    'peMeta             nil
+    'triggersSaved      nil
+    'origMenuTrigs      nil
+    'bindkeysSaved      nil
+    'origBindKeys       nil
+  )
+)
+
+unless(tablep(propPlusState->peMeta)
+  propPlusState->peMeta = makeTable('propPlusPeMeta nil)
+)
+
+;; ----------------------------------------------------------------------------
+;; 2. Pure SKILL Utilities (Headless-Safe, IC6.1+ Compatible)
+;; ----------------------------------------------------------------------------
+
+procedure(propPlusTrim(s)
+  let((res len i j)
+    if(!stringp(s) then
+      ""
+    else
+      res = s
+      len = strlen(res)
+      i = 1
+      while(i <= len && member(substring(res i 1) '(" " "\t" "\n" "\r"))
+        i = i + 1
+      )
+      j = len
+      while(j >= i && member(substring(res j 1) '(" " "\t" "\n" "\r"))
+        j = j - 1
+      )
+      if(i > j then "" else substring(res i j - i + 1))
+    )
+  )
+)
+
+procedure(propPlusIdx(item lst)
+  let((m)
+    when((m = member(item lst))
+      length(lst) - length(m)
+    )
+  )
+)
+
+procedure(propPlusUiReadyP()
+  and(
+    isCallable('hiGraphicMode)
+    car(errset(hiGraphicMode()))
+  )
+)
+
+procedure(propPlusValidPos(pos)
+  when(listp(pos) && length(pos) >= 2 && numberp(car(pos)) && numberp(cadr(pos))
+    list(fix(car(pos)) fix(cadr(pos)))
+  )
+)
+
+procedure(propPlusIsSchematicWindow(win)
+  let((ciw r vt app)
+    ciw = if(isCallable('hiGetCIWindow) then car(errset(hiGetCIWindow())) else nil)
+    if(!win || !windowp(win) || win == ciw then
+      nil
+    else
+      r = if(isCallable('deGetViewType) then errset(deGetViewType(win)) else nil)
+      vt = if(r then car(r) else nil)
+      app = if(isCallable('hiGetAppType) then car(errset(hiGetAppType(win))) else nil)
+      or(
+        member(vt '("schematic" "schematicSymbol" "schematicXL"
+                    "artist-schematic" "explorer-schematic" "maestro-schematic"))
+        member(app '("Schematics" "Schematics XL" "Schematics_XL" "Symbol" "Symbol XL"))
+      )
+    )
+  )
+)
+
+procedure(propPlusActiveWindow()
+  let((win)
+    win = if(isCallable('hiGetCurrentWindow) then car(errset(hiGetCurrentWindow())) else nil)
+    when(win && windowp(win) win)
+  )
+)
+
+procedure(propPlusIsReadOnlyP(obj cv)
+  let((targetCv mode)
+    targetCv = cond(
+      (dbobjectp(obj) && obj~>objType == "cellView" obj)
+      (dbobjectp(obj) && dbobjectp(obj~>cellView) obj~>cellView)
+      (dbobjectp(cv) cv)
+      (t nil)
+    )
+    mode = if(dbobjectp(targetCv) then targetCv~>mode else nil)
+    mode == "r"
+  )
+)
+
+procedure(propPlusAllPeFormSyms()
+  let((vars syms)
+    when(isCallable('listVariables)
+      vars = car(errset(listVariables("^_peForm")))
+      foreach(v vars
+        when(symbolp(v) && boundp(v) && type(symeval(v)) == 'formStruct
+          syms = cons(v syms)
+        )
+      )
+    )
+    syms
+  )
+)
+
+procedure(propPlusDisplayedPeFormSyms()
+  setof(sym propPlusAllPeFormSyms()
+    car(errset(hiIsFormDisplayed(symeval(sym))))
+  )
+)
+
+;; Normalize a field value into a stable comparable key (handles hiLayerField lists)
+procedure(propPlusNormFieldVal(val)
+  cond(
+    (listp(val) && length(val) >= 4 && stringp(cadddr(val))
+      cadddr(val)
+    )
+    (t val)
+  )
+)
+
+;; ----------------------------------------------------------------------------
+;; 3. Form Modification Detection & Shared-Field Transfer (Non-Commit Fallback)
+;; ----------------------------------------------------------------------------
+
+procedure(propPlusSchFormModifiedP(f)
+  prog((skipSyms skipTypes fld)
+    unless(f && type(f) == 'formStruct
+      return(nil)
+    )
+    when(f->modifiedCDFParams
+      return(t)
+    )
+    skipSyms = '(objScope objGroup objFrame InfoAll InfoSysUser
+                 propPlusBtn vpwlVisPropBtn)
+    skipTypes = '(frame buttonOnly labelOnly separator)
+    foreach(fn f->fieldList
+      unless(member(fn skipSyms)
+        fld = get(f fn)
+        when(fld && !member(fld->fieldType skipTypes)
+          when(fld->modified
+            return(t)
+          )
+          when(member('lastValue fld->?) &&
+               !equal(propPlusNormFieldVal(fld->value) propPlusNormFieldVal(fld->lastValue))
+            return(t)
+          )
+        )
+      )
+    )
+    return(nil)
+  )
+)
+
+procedure(propPlusCapturePeSnapshot(pf)
+  let((vals fld)
+    vals = nil
+    when(pf && type(pf) == 'formStruct
+      foreach(fn pf->fieldList
+        fld = get(pf fn)
+        when(fld && !member(fld->fieldType '(frame buttonOnly labelOnly separator))
+          vals = cons(list(fn propPlusNormFieldVal(fld->value)) vals)
+        )
+      )
+    )
+    list(nil
+      'fields copy(pf->fieldList)
+      'vals   vals
+    )
+  )
+)
+
+procedure(propPlusPeFormModifiedP(pf meta)
+  prog((snap initFields initVals fld initPair curVal)
+    unless(pf && type(pf) == 'formStruct
+      return(nil)
+    )
+    when(pf->_deletedProps
+      return(t)
+    )
+    snap = meta && meta->initialSnapshot
+    initFields = snap && snap->fields
+    initVals = snap && snap->vals
+    ;; Detect added/deleted property fields via Add / Delete buttons
+    when(initFields
+      foreach(fn pf->fieldList
+        unless(member(fn initFields) ||
+               (meta && (fn == meta->btnSym || fn == meta->tagSym || fn == meta->barSym))
+          return(t)
+        )
+      )
+    )
+    foreach(fn pf->fieldList
+      unless(meta && (fn == meta->btnSym || fn == meta->tagSym || fn == meta->barSym)
+        fld = get(pf fn)
+        when(fld && !member(fld->fieldType '(frame buttonOnly labelOnly separator))
+          when(fld->modified
+            return(t)
+          )
+          initPair = initVals && assoc(fn initVals)
+          when(initPair
+            curVal = propPlusNormFieldVal(fld->value)
+            unless(equal(curVal cadr(initPair))
+              return(t)
+            )
+          )
+        )
+      )
+    )
+    return(nil)
+  )
+)
+
+;; Shared field mapping pairs: (schFieldSym peFieldSym)
+procedure(propPlusSharedFieldPairs()
+  '(
+    (labelText    theLabel)
+    (labelHeight  height)
+    (labelFont    labelFont)
+    (labelJustify justify)
+    (labelDrafted isDrafted)
+    (labelOverbar isOverbar)
+    (instanceName Name)
+    (libraryName  libName)
+    (cellName     cellName)
+    (viewName     viewName)
+  )
+)
+
+procedure(propPlusCaptureSharedFromSch(f)
+  let((res sSym fld)
+    res = nil
+    when(f && type(f) == 'formStruct
+      foreach(pair propPlusSharedFieldPairs()
+        sSym = car(pair)
+        fld = get(f sSym)
+        when(fld && member(sSym f->fieldList)
+          res = cons(list(cadr(pair) fld->value) res)
+        )
+      )
+    )
+    res
+  )
+)
+
+procedure(propPlusCaptureSharedFromPe(pf)
+  let((res pSym fld)
+    res = nil
+    when(pf && type(pf) == 'formStruct
+      foreach(pair propPlusSharedFieldPairs()
+        pSym = cadr(pair)
+        fld = get(pf pSym)
+        when(fld && member(pSym pf->fieldList)
+          res = cons(list(car(pair) fld->value) res)
+        )
+      )
+    )
+    res
+  )
+)
+
+procedure(propPlusApplySharedTransfer(targetForm transferList)
+  let((fld val)
+    when(targetForm && type(targetForm) == 'formStruct && listp(transferList)
+      foreach(pair transferList
+        fld = get(targetForm car(pair))
+        val = cadr(pair)
+        when(fld && member(car(pair) targetForm->fieldList) && (!member('editable fld->?) || fld->editable) && (!member('enabled fld->?) || fld->enabled)
+          errset(
+            when(!equal(fld->value val)
+              fld->value = val
+            )
+          )
+        )
+      )
+    )
+    t
+  )
+)
+
+;; ----------------------------------------------------------------------------
+;; 4. Standard Q (schObjPropForm) Button Injection & Map Hook
+;; ----------------------------------------------------------------------------
+
+procedure(propPlusHasVpwlBtnP(f)
+  and(
+    f
+    type(f) == 'formStruct
+    get(f 'vpwlVisPropBtn) != nil
+    member('vpwlVisPropBtn f->fieldList) != nil
+  )
+)
+
+procedure(propPlusSyncSchBtnPos()
+  prog((s f hasVpwl wantMode coords btn)
+    s = propPlusState
+    unless(s->installed && propPlusUiReadyP()
+      return(nil)
+    )
+    unless(boundp('schObjPropForm) && (f = schObjPropForm) && type(f) == 'formStruct
+      return(nil)
+    )
+    hasVpwl = propPlusHasVpwlBtnP(f)
+    wantMode = if(hasVpwl then 'belowVpwl else 'normal)
+    when(get(f 'propPlusBtn) && member('propPlusBtn f->fieldList) && s->schBtnMode == wantMode
+      return(t)
+    )
+    when(get(f 'propPlusBtn) && isCallable('hiDeleteField)
+      errset(hiDeleteField(f 'propPlusBtn))
+    )
+    ;; Normal: top-right inside objFrame aligned with Apply To cyclic fields.
+    ;; Below VPWL: cleanly underneath Visual PWL Editor button (296:26 164:28).
+    coords = if(wantMode == 'belowVpwl then
+      list(368:56 92:23)
+    else
+      list(384:12 92:25)
+    )
+    btn = hiCreateButton(
+      ?name       'propPlusBtn
+      ?buttonText "Property+"
+      ?callback   "propPlusSwitchToPe()"
+    )
+    when(btn && errset(hiAddField(f cons(btn coords)))
+      s->schBtnMode = wantMode
+      return(t)
+    )
+    return(nil)
+  )
+)
+
+procedure(propPlusHookSchMapCB(f)
+  let((s cur)
+    s = propPlusState
+    when(f && type(f) == 'formStruct
+      cur = f->_mapCB
+      unless(stringp(cur) && index(cur "propPlusOnSchMap")
+        unless(s->schMapHooked
+          s->origSchMapCB = cur
+          s->schMapHooked = t
+        )
+        f->_mapCB = if(stringp(cur) && strlen(propPlusTrim(cur)) > 0 then
+          sprintf(nil "progn(%s propPlusOnSchMap())" cur)
+        else
+          "propPlusOnSchMap()"
+        )
+      )
+    )
+    t
+  )
+)
+
+procedure(propPlusUnhookSchMapCB()
+  let((s f)
+    s = propPlusState
+    when(boundp('schObjPropForm) && (f = schObjPropForm) && type(f) == 'formStruct
+      when(s->schMapHooked
+        f->_mapCB = s->origSchMapCB
+      )
+      when(get(f 'propPlusBtn) && isCallable('hiDeleteField)
+        errset(hiDeleteField(f 'propPlusBtn))
+      )
+    )
+    s->schMapHooked = nil
+    s->origSchMapCB = nil
+    s->schBtnMode = nil
+    t
+  )
+)
+
+procedure(propPlusOnSchMap()
+  when(propPlusState->installed
+    propPlusSyncSchBtnPos()
+    ;; Deferred re-check catches late CDF formInitProc buttons (e.g. VPWL)
+    when(isCallable('hiRegTimer)
+      errset(hiRegTimer("propPlusSyncSchBtnPos()" 1))
+    )
+  )
+  t
+)
+
+procedure(propPlusEnsureSchFormButton()
+  let((f)
+    when(propPlusState->installed && propPlusUiReadyP() &&
+         boundp('schObjPropForm) && (f = schObjPropForm) && type(f) == 'formStruct
+      propPlusHookSchMapCB(f)
+      propPlusSyncSchBtnPos()
+    )
+    t
+  )
+)
+
+;; ----------------------------------------------------------------------------
+;; 5. Property+ (_peForm*) Button Injection & Teardown
+;; ----------------------------------------------------------------------------
+
+procedure(propPlusInjectPeButton(peSym meta)
+  prog((pf suf btnSym tagSym barSym tagText btn lbl hbox ok)
+    unless(symbolp(peSym) && boundp(peSym) && (pf = symeval(peSym)) && type(pf) == 'formStruct
+      return(nil)
+    )
+    suf = symbolToString(peSym)
+    btnSym = stringToSymbol(sprintf(nil "propPlusStdQBtn_%s" suf))
+    tagSym = stringToSymbol(sprintf(nil "propPlusTag_%s" suf))
+    barSym = stringToSymbol(sprintf(nil "propPlusTopBar_%s" suf))
+    when(get(pf btnSym)
+      return(t)
+    )
+    tagText = cond(
+      (meta && meta->isReadOnly "Property+ (Read-Only)")
+      (meta && meta->isEip      "Property+ (Edit-In-Place)")
+      (t                        "Property+")
+    )
+    btn = hiCreateButton(
+      ?name       btnSym
+      ?buttonText "Standard Q"
+      ?callback   sprintf(nil "propPlusSwitchToSch('%s)" suf)
+    )
+    ok = nil
+    ;; IC6.1.7+ / IC23.1 / IC25.1+ hiLayoutForm path (top_layout is vbox)
+    when(pf->hiMainLayout &&
+         isCallable('hiCreateHorizontalBoxLayout) &&
+         isCallable('hiInsertItemToLayout) &&
+         isCallable('hiCreateLabel)
+      lbl = hiCreateLabel(?name tagSym ?labelText tagText)
+      hbox = hiCreateHorizontalBoxLayout(
+        barSym
+        ?items list(lbl list('stretch_item 1) btn)
+      )
+      when(hbox && car(errset(hiInsertItemToLayout(pf hbox ?index 0 ?toLayout 'top_layout)))
+        ok = t
+      )
+    )
+    ;; Fallback for legacy 2D / non-hiLayout forms (early IC6.1)
+    unless(ok
+      when(car(errset(hiAddField(pf list(btn 280:6 110:25))))
+        barSym = nil
+        tagSym = nil
+        ok = t
+      )
+    )
+    when(ok && meta
+      meta->btnSym = btnSym
+      meta->tagSym = tagSym
+      meta->barSym = barSym
+    )
+    return(ok)
+  )
+)
+
+procedure(propPlusStripPeButtons()
+  let((s pf meta items idx)
+    s = propPlusState
+    when(tablep(s->peMeta)
+      foreach(peSym s->peMeta
+        meta = s->peMeta[peSym]
+        when(symbolp(peSym) && boundp(peSym) && (pf = symeval(peSym)) && type(pf) == 'formStruct
+          cond(
+            (meta && meta->barSym && pf->hiMainLayout &&
+             isCallable('hiGetLayoutItems) && isCallable('hiDeleteItemFromLayout)
+              items = car(errset(hiGetLayoutItems(pf 'top_layout)))
+              idx = 0
+              foreach(it items
+                when(listp(it) && length(it) >= 3 && caddr(it) == meta->barSym
+                  errset(hiDeleteItemFromLayout(idx pf 'top_layout))
+                )
+                idx = idx + 1
+              )
+            )
+            (meta && meta->btnSym && isCallable('hiDeleteField)
+              errset(hiDeleteField(pf meta->btnSym))
+            )
+          )
+        )
+      )
+      s->peMeta = makeTable('propPlusPeMeta nil)
+    )
+    t
+  )
+)
+
+;; ----------------------------------------------------------------------------
+;; 6. Bidirectional In-Place Switching & State Unification
+;; ----------------------------------------------------------------------------
+
+procedure(propPlusCallOrigQ()
+  let((win app e orig)
+    if(propPlusState->useAvsQ && isCallable('avsCallOrigQ) then
+      avsCallOrigQ()
+    else
+      win = propPlusActiveWindow()
+      app = win && isCallable('hiGetAppType) && car(errset(hiGetAppType(win)))
+      e = or(
+        app && assoc(app propPlusState->origBindKeys)
+        assoc("Schematics" propPlusState->origBindKeys)
+      )
+      orig = e && cadr(e)
+      if(!stringp(orig) || orig == "" || orig == "propPlusStandaloneQ()" || orig == "schHiObjectProperty()" then
+        when(isCallable('schHiObjectProperty)
+          schHiObjectProperty()
+        )
+      else
+        errsetstring(orig)
+      )
+    )
+  )
+)
+
+procedure(propPlusSetTempPlacement(pos)
+  let((ciw oldFP)
+    ciw = if(isCallable('hiGetCIWindow) then car(errset(hiGetCIWindow())) else nil)
+    oldFP = ciw && ciw->formPlacement
+    when(pos && ciw
+      errset(ciw->formPlacement = "default")
+    )
+    list(ciw oldFP)
+  )
+)
+
+procedure(propPlusRestorePlacement(saved)
+  let((ciw oldFP)
+    ciw = car(saved)
+    oldFP = cadr(saved)
+    when(ciw && stringp(oldFP)
+      errset(ciw->formPlacement = oldFP)
+    )
+    t
+  )
+)
+
+procedure(propPlusIsEipWindowP(win)
+  let((topCv editCv)
+    when(win && windowp(win) && isCallable('geGetTopLevelCellView) && isCallable('geGetEditCellView)
+      topCv = car(errset(geGetTopLevelCellView(win)))
+      editCv = car(errset(geGetEditCellView(win)))
+      and(dbobjectp(topCv) dbobjectp(editCv) topCv != editCv)
+    )
+  )
+)
+
+;; Launch geQuerySelSet() for a target object (or cellview when targetObj=nil),
+;; positioned in-place at `pos`, injecting the reverse "Standard Q" button.
+procedure(propPlusOpenPeForTarget(win targetObj origSel pos origObjScope origObjGroup sharedTransfer)
+  prog((s cv isRO isEip narrowed existingSyms savedFP newSyms peSym pf meta validOrig)
+    s = propPlusState
+    unless(propPlusUiReadyP() && isCallable('geQuerySelSet)
+      return(nil)
+    )
+    unless(win && windowp(win)
+      win = propPlusActiveWindow()
+    )
+    unless(win && windowp(win)
+      warn("Property+: Open or focus a schematic or symbol window first.\n")
+      return(nil)
+    )
+    errset(hiSetCurrentWindow(win))
+    cv = car(errset(geGetEditCellView(win)))
+    isRO = propPlusIsReadOnlyP(targetObj cv)
+    isEip = propPlusIsEipWindowP(win)
+
+    ;; Temporarily narrow multi-selection to the single focused object so
+    ;; geQuerySelSet() opens one clean in-place dialog instead of N stacked windows.
+    narrowed = nil
+    when(dbobjectp(targetObj)
+      let((curSel)
+        curSel = car(errset(geGetSelSet(win)))
+        when(null(curSel) || cdr(curSel) || car(curSel) != targetObj
+          errset(geDeselectAll(win))
+          errset(geSelectObject(targetObj))
+          narrowed = t
+        )
+      )
+    )
+    when(null(targetObj)
+      let((curSel)
+        curSel = car(errset(geGetSelSet(win)))
+        when(curSel
+          errset(geDeselectAll(win))
+          narrowed = t
+        )
+      )
+    )
+
+    existingSyms = propPlusAllPeFormSyms()
+    savedFP = propPlusSetTempPlacement(pos)
+    when(pos
+      errset(hiSetFormPosition(pos))
+    )
+    errset(geQuerySelSet(win) t)
+    propPlusRestorePlacement(savedFP)
+
+    ;; Restore full multi-selection on the canvas if we narrowed it temporarily
+    when(narrowed && listp(origSel) && cdr(origSel)
+      validOrig = setof(o origSel dbobjectp(o))
+      when(validOrig
+        errset(geDeselectAll(win))
+        foreach(o validOrig
+          errset(geSelectObject(o))
+        )
+      )
+    )
+
+    ;; Locate the newly created _peForm<N>
+    newSyms = setof(sym propPlusDisplayedPeFormSyms() !member(sym existingSyms))
+    peSym = car(newSyms)
+    unless(peSym
+      ;; Fallback: match displayed _peForm* by _dbObject
+      peSym = car(setof(sym propPlusDisplayedPeFormSyms()
+        let((f)
+          f = symeval(sym)
+          or(
+            and(dbobjectp(targetObj) f->_dbObject == targetObj)
+            and(null(targetObj) dbobjectp(cv) f->_dbObject == cv)
+          )
+        )
+      ))
+    )
+    unless(peSym
+      peSym = car(propPlusDisplayedPeFormSyms())
+    )
+    unless(peSym
+      return(nil)
+    )
+
+    pf = symeval(peSym)
+    when(sharedTransfer && !propPlusAutoSync
+      propPlusApplySharedTransfer(pf sharedTransfer)
+    )
+
+    meta = list(nil
+      'peSym           peSym
+      'win             win
+      'targetObj       if(dbobjectp(pf->_dbObject) then pf->_dbObject else targetObj)
+      'origSel         origSel
+      'origObjScope    origObjScope
+      'origObjGroup    origObjGroup
+      'isReadOnly      isRO
+      'isEip           isEip
+      'btnSym          nil
+      'tagSym          nil
+      'barSym          nil
+      'initialSnapshot propPlusCapturePeSnapshot(pf)
+    )
+    s->peMeta[peSym] = meta
+    propPlusInjectPeButton(peSym meta)
+    return(peSym)
+  )
+)
+
+;; Button callback inside schObjPropForm ("Property+")
+procedure(propPlusSwitchToPe()
+  let((s f win objId cv origSel pos origScope origGroup isRO wasMod shared)
+    s = propPlusState
+    when(!s->switching && boundp('schObjPropForm) && (f = schObjPropForm) &&
+         type(f) == 'formStruct && car(errset(hiIsFormDisplayed(f)))
+      s->switching = t
+      pos = propPlusValidPos(car(errset(hiGetFormLocation(f))))
+      win = if(f~>windowId && windowp(f~>windowId) then f~>windowId else propPlusActiveWindow())
+      objId = if(dbobjectp(f~>objId) then f~>objId else nil)
+      cv = cond(
+        (dbobjectp(f~>cellViewId) f~>cellViewId)
+        (dbobjectp(objId) && dbobjectp(objId~>cellView) objId~>cellView)
+        (win car(errset(geGetEditCellView(win))))
+        (t nil)
+      )
+      origSel = if(win then car(errset(geGetSelSet(win))) else nil)
+      origScope = f->objScope && f->objScope->value
+      origGroup = f->objGroup && f->objGroup->value
+      isRO = propPlusIsReadOnlyP(objId cv)
+      wasMod = propPlusSchFormModifiedP(f)
+      shared = if(!propPlusAutoSync && wasMod then propPlusCaptureSharedFromSch(f) else nil)
+      s->pendingToPe = list(nil
+        'win       win
+        'objId     objId
+        'cv        cv
+        'origSel   origSel
+        'pos       pos
+        'origScope origScope
+        'origGroup origGroup
+        'isRO      isRO
+        'wasMod    wasMod
+        'shared    shared
+      )
+      if(isCallable('hiRegTimer) then
+        errset(hiRegTimer("propPlusDoSwitchToPe()" 0))
+      else
+        propPlusDoSwitchToPe()
+      )
+    )
+    t
+  )
+)
+
+procedure(propPlusDoSwitchToPe()
+  prog((s req f win objId origSel pos origScope origGroup isRO wasMod shared
+        shouldApply targetObj curSel)
+    s = propPlusState
+    req = s->pendingToPe
+    s->pendingToPe = nil
+    unless(req
+      s->switching = nil
+      return(nil)
+    )
+    win = req->win
+    objId = req->objId
+    origSel = req->origSel
+    pos = req->pos
+    origScope = req->origScope
+    origGroup = req->origGroup
+    isRO = req->isRO
+    wasMod = req->wasMod
+    shared = req->shared
+
+    when(boundp('schObjPropForm) && (f = schObjPropForm) &&
+         type(f) == 'formStruct && car(errset(hiIsFormDisplayed(f)))
+      unless(pos
+        pos = propPlusValidPos(car(errset(hiGetFormLocation(f))))
+      )
+      shouldApply = and(!isRO propPlusAutoSync or(wasMod propPlusSchFormModifiedP(f)))
+      if(shouldApply then
+        errset(hiFormDone(f))
+      else
+        errset(hiFormCancel(f))
+      )
+      ;; Validation guard: if schObjPropForm refused to close, abort switch!
+      when(car(errset(hiIsFormDisplayed(f)))
+        s->switching = nil
+        return(nil)
+      )
+    )
+
+    ;; Resolve live target object (handles master swap / raw shapes / empty sel)
+    curSel = if(win && windowp(win) then car(errset(geGetSelSet(win))) else nil)
+    targetObj = cond(
+      (dbobjectp(objId) objId)
+      (listp(curSel) && dbobjectp(car(curSel)) car(curSel))
+      (listp(origSel) && dbobjectp(car(origSel)) car(origSel))
+      (t nil)
+    )
+    when(win && windowp(win) && isCallable('hiRedraw)
+      errset(hiRedraw(win))
+    )
+    propPlusOpenPeForTarget(
+      win targetObj
+      if(curSel then curSel else origSel)
+      pos origScope origGroup shared
+    )
+    s->switching = nil
+    return(t)
+  )
+)
+
+;; Button callback inside _peForm<N> ("Standard Q")
+procedure(propPlusSwitchToSch(peSym)
+  let((s)
+    s = propPlusState
+    when(!s->switching && symbolp(peSym)
+      s->switching = t
+      s->pendingToSch = peSym
+      if(isCallable('hiRegTimer) then
+        errset(hiRegTimer("propPlusDoSwitchToSch()" 0))
+      else
+        propPlusDoSwitchToSch()
+      )
+    )
+    t
+  )
+)
+
+procedure(propPlusDoSwitchToSch()
+  prog((s peSym pf meta pos obj win cv isRO wasMod shouldApply shared
+        oldPl validSel savedFP f steps maxSteps)
+    s = propPlusState
+    peSym = s->pendingToSch
+    s->pendingToSch = nil
+    unless(symbolp(peSym) && boundp(peSym) && (pf = symeval(peSym)) && type(pf) == 'formStruct
+      s->switching = nil
+      return(nil)
+    )
+    meta = if(tablep(s->peMeta) then s->peMeta[peSym] else nil)
+    pos = propPlusValidPos(car(errset(hiGetFormLocation(pf))))
+    obj = cond(
+      (dbobjectp(pf->_dbObject) pf->_dbObject)
+      (meta && dbobjectp(meta->targetObj) meta->targetObj)
+      (t nil)
+    )
+    win = if(meta && windowp(meta->win) then meta->win else propPlusActiveWindow())
+    cv = if(win && windowp(win) then car(errset(geGetEditCellView(win))) else nil)
+    isRO = propPlusIsReadOnlyP(obj cv)
+    wasMod = propPlusPeFormModifiedP(pf meta)
+    shared = if(!propPlusAutoSync && wasMod then propPlusCaptureSharedFromPe(pf) else nil)
+    shouldApply = and(!isRO propPlusAutoSync wasMod)
+
+    ;; CRITICAL: bind _plForm to the form SYMBOL (peSym) before hiFormDone/Cancel
+    ;; so Cadence's peSetShapeAtts(_plForm) / peSetTrueInstAtts(_plForm) /
+    ;; peSetObjectProps(_plForm) always target this exact form even if multiple
+    ;; _peForm* windows are open simultaneously.
+    let((wantedInstName)
+      wantedInstName = nil
+      when(shouldApply && dbobjectp(obj) && obj~>objType == "inst" &&
+           get(pf 'Name) && stringp(pf->Name->value)
+        let((wn)
+          wn = propPlusTrim(pf->Name->value)
+          when(strlen(wn) > 0 && wn != obj~>name
+            wantedInstName = wn
+            ;; Reset field before hiFormDone so Cadence's peSetObjectProps
+            ;; does not warn about 'Name' conflicting with attribute 'name'
+            errset(pf->Name->value = obj~>name)
+            errset(pf->Name->modified = nil)
+          )
+        )
+      )
+      when(car(errset(hiIsFormDisplayed(pf)))
+        oldPl = if(boundp('_plForm) then _plForm else nil)
+        _plForm = peSym
+        if(shouldApply then
+          errset(hiFormDone(pf))
+        else
+          errset(hiFormCancel(pf))
+        )
+        when(oldPl && oldPl != peSym
+          _plForm = oldPl
+        )
+        ;; Validation guard: if _peForm refused to close, abort switch!
+        when(car(errset(hiIsFormDisplayed(pf)))
+          s->switching = nil
+          return(nil)
+        )
+      )
+      when(wantedInstName && dbobjectp(obj)
+        errset(obj~>name = wantedInstName)
+      )
+    )
+    when(tablep(s->peMeta)
+      remove(peSym s->peMeta)
+    )
+
+    when(win && windowp(win)
+      errset(hiSetCurrentWindow(win))
+      when(isCallable('hiRedraw)
+        errset(hiRedraw(win))
+      )
+      ;; Restore selection cleanly (preserve multi-selection if present)
+      cond(
+        (dbobjectp(obj) && obj~>objType == "cellView"
+          errset(geDeselectAll(win))
+        )
+        (meta && listp(meta->origSel) && cdr(meta->origSel)
+          validSel = setof(o meta->origSel dbobjectp(o))
+          when(dbobjectp(obj) && !member(obj validSel)
+            validSel = cons(obj validSel)
+          )
+          when(validSel
+            errset(geDeselectAll(win))
+            foreach(o validSel
+              errset(geSelectObject(o))
+            )
+          )
+        )
+        (dbobjectp(obj)
+          errset(geDeselectAll(win))
+          errset(geSelectObject(obj))
+        )
+      )
+    )
+
+    ;; Open Standard Q (schObjPropForm) at the exact same screen coordinates
+    savedFP = propPlusSetTempPlacement(pos)
+    when(pos
+      errset(hiStoreFormLocation('schObjPropForm pos))
+      errset(hiSetFormPosition(pos))
+    )
+    propPlusCallOrigQ()
+    propPlusRestorePlacement(savedFP)
+
+    when(boundp('schObjPropForm) && (f = schObjPropForm) &&
+         type(f) == 'formStruct && car(errset(hiIsFormDisplayed(f)))
+      ;; Navigate back to exact object when multi-selection is active
+      when(dbobjectp(obj) && obj~>objType != "cellView" &&
+           dbobjectp(f~>objId) && f~>objId != obj &&
+           meta && listp(meta->origSel) && cdr(meta->origSel) &&
+           isCallable('schObjPropOrder)
+        maxSteps = if(meta && listp(meta->origSel) then length(meta->origSel) else 1)
+        steps = 0
+        while(steps < maxSteps && f~>objId != obj
+          errset(schObjPropOrder('next))
+          steps = steps + 1
+        )
+      )
+      ;; Restore Apply To scope if user had selected "all selected"
+      when(meta && stringp(meta->origObjScope) && f->objScope &&
+           member(meta->origObjScope f->objScope->choices) &&
+           f->objScope->value != meta->origObjScope
+        errset(f->objScope->value = meta->origObjScope)
+      )
+      when(shared && !propPlusAutoSync
+        propPlusApplySharedTransfer(f shared)
+      )
+      propPlusEnsureSchFormButton()
+    )
+    s->switching = nil
+    return(t)
+  )
+)
+
+;; ----------------------------------------------------------------------------
+;; 7. User Entrypoints & Shared <Key>q Handler
+;; ----------------------------------------------------------------------------
+
+;; Open Property+ (geQuerySelSet) directly for current selection or CellView.
+procedure(propPlusOpen(@optional win)
+  prog((w sel targetObj pos)
+    w = if(win && windowp(win) then win else propPlusActiveWindow())
+    unless(w && windowp(w)
+      warn("Property+: Open or focus a schematic or symbol window first.\n")
+      return(nil)
+    )
+    ;; If schObjPropForm is already displayed, perform seamless in-place switch!
+    when(boundp('schObjPropForm) && schObjPropForm &&
+         type(schObjPropForm) == 'formStruct && car(errset(hiIsFormDisplayed(schObjPropForm)))
+      return(propPlusSwitchToPe())
+    )
+    sel = car(errset(geGetSelSet(w)))
+    targetObj = if(listp(sel) && dbobjectp(car(sel)) then car(sel) else nil)
+    pos = nil
+    return(propPlusOpenPeForTarget(w targetObj sel pos nil nil nil))
+  )
+)
+
+;; Shared <Key>q handler (registered at priority 90 -- after CNote=20 & VPWL=50).
+;; In "standard" mode (default): schedules Property+ button injection and
+;; returns nil so stock schHiObjectProperty() (or user's original 'q') runs.
+;; In "property_plus" mode: opens Property+ directly and returns t.
+procedure(propPlusHandleQ(win sel)
+  if(!propPlusState->installed then
+    nil
+  else
+    if(propPlusDefaultMode == "property_plus" && propPlusIsSchematicWindow(win) then
+      propPlusOpen(win)
+      t
+    else
+      when(isCallable('hiRegTimer)
+        errset(hiRegTimer("propPlusEnsureSchFormButton()" 0))
+      )
+      nil
+    )
+  )
+)
+
+procedure(propPlusStandaloneQ()
+  let((win sel)
+    win = propPlusActiveWindow()
+    sel = if(win then car(errset(geGetSelSet(win))) else nil)
+    unless(propPlusHandleQ(win sel)
+      propPlusCallOrigQ()
+      propPlusEnsureSchFormButton()
+    )
+  )
+  t
+)
+
+;; ----------------------------------------------------------------------------
+;; 8. Settings Toggles, Status & Pure-ASCII Native Help
+;; ----------------------------------------------------------------------------
+
+procedure(propPlusSyncMenuLabels()
+  let((syncLbl modeLbl items)
+    syncLbl = sprintf(nil "Auto-Sync Edits on Switch [%s]"
+      if(propPlusAutoSync then "ON" else "OFF"))
+    modeLbl = sprintf(nil "Default 'q' Target [%s]"
+      if(propPlusDefaultMode == "property_plus" then "Property+" else "Standard Q"))
+    when(isCallable('avsSetMenuItemText)
+      errset(avsSetMenuItemText('propPlusItemAutoSync syncLbl))
+      errset(avsSetMenuItemText('propPlusItemDefMode modeLbl))
+    )
+    when(!propPlusState->useAvsMenu && boundp('propPlusMenu) && propPlusMenu &&
+         isCallable('hiGetMenuItems) && isCallable('hiSetMenuItemText)
+      items = car(errset(hiGetMenuItems(propPlusMenu)))
+      when(listp(items) && member('propPlusItemAutoSync items)
+        errset(hiSetMenuItemText(propPlusMenu 'propPlusItemAutoSync syncLbl))
+      )
+      when(listp(items) && member('propPlusItemDefMode items)
+        errset(hiSetMenuItemText(propPlusMenu 'propPlusItemDefMode modeLbl))
+      )
+    )
+    t
+  )
+)
+
+procedure(propPlusToggleAutoSync()
+  propPlusAutoSync = !propPlusAutoSync
+  propPlusSyncMenuLabels()
+  printf("Property+: Auto-Sync Edits on Switch is now %s.\n"
+    if(propPlusAutoSync then "ON" else "OFF"))
+  propPlusAutoSync
+)
+
+procedure(propPlusToggleDefaultMode()
+  propPlusDefaultMode = if(propPlusDefaultMode == "property_plus" then "standard" else "property_plus")
+  propPlusSyncMenuLabels()
+  printf("Property+: Default 'q' target is now %s.\n"
+    if(propPlusDefaultMode == "property_plus" then "Property+" else "Standard Q"))
+  propPlusDefaultMode
+)
+
+procedure(propPlusRefresh()
+  propPlusEnsureSchFormButton()
+  when(propPlusState->useAvsQ && isCallable('avsRegisterQHandler)
+    errset(avsRegisterQHandler('property_plus 'propPlusHandleQ 90))
+  )
+  propPlusSyncMenuLabels()
+  printf("Property+: hooks and button refreshed.\n")
+  t
+)
+
+procedure(propPlusStatusText()
+  let((win sel schReady peOpen lines)
+    win = propPlusActiveWindow()
+    sel = if(win then car(errset(geGetSelSet(win))) else nil)
+    schReady = and(
+      boundp('schObjPropForm)
+      schObjPropForm
+      type(schObjPropForm) == 'formStruct
+      get(schObjPropForm 'propPlusBtn) != nil
+    )
+    peOpen = length(propPlusDisplayedPeFormSyms())
+    lines = list(
+      "Property+ (v1.0) - Status"
+      ""
+      sprintf(nil "Installed             : %s" if(propPlusState->installed then "YES" else "NO"))
+      sprintf(nil "Loader Mode           : %s" if(propPlusState->useAvsMenu then "AwesomeSkills Unified" else "Standalone"))
+      sprintf(nil "Default 'q' Target    : %s" if(propPlusDefaultMode == "property_plus" then "Property+" else "Standard Q"))
+      sprintf(nil "Auto-Sync on Switch   : %s" if(propPlusAutoSync then "ON (apply/sync in-place)" else "OFF (memory field transfer)"))
+      sprintf(nil "Standard Q Button     : %s" if(schReady then "Injected on schObjPropForm" else "Armed (injects on first 'q')"))
+      sprintf(nil "Open Property+ Forms  : %d" peOpen)
+      sprintf(nil "Current Selection     : %d object(s)" if(listp(sel) then length(sel) else 0))
+    )
+    buildString(lines "\n")
+  )
+)
+
+procedure(propPlusShowStatus()
+  let((txt)
+    txt = propPlusStatusText()
+    printf("\n%s\n\n" txt)
+    when(propPlusUiReadyP() && isCallable('hiDisplayAppDBox)
+      errset(hiDisplayAppDBox(
+        ?name         'propPlusStatusBox
+        ?dboxBanner   "Property+ Status"
+        ?dboxText     txt
+        ?dialogType   if(boundp('hicInformationDialog) then hicInformationDialog else 3)
+        ?dialogStyle  'modeless
+        ?buttonLayout 'Close
+      ))
+    )
+    t
+  )
+)
+
+procedure(propPlusHelpText()
+  buildString(list(
+    "Property+ (v1.0)"
+    ""
+    "Embeds Cadence Virtuoso's hidden raw property editor (geQuerySelSet())"
+    "directly inside the standard Schematic / Symbol 'q' dialog with seamless"
+    "bidirectional in-place switching and unified state synchronization."
+    ""
+    "Native Workflow:"
+    "  1. Select any label, note, instance, wire, pin, or shape (or nothing"
+    "     for CellView properties) and press 'q'."
+    "  2. Click 'Property+' at the top-right of Edit Object Properties to"
+    "     switch in-place to the raw Property Editor (geQuerySelSet)."
+    "  3. Remap text/shape color via 'layer' (LPP), or edit orient, xy, mag,"
+    "     labelType, purpose, status, and raw DB properties."
+    "  4. Click 'Standard Q' at the top-right of Property+ to switch back"
+    "     in-place with all shared and exclusive edits synchronized."
+    ""
+    "Tips:"
+    "  - Works in Schematic, Symbol, Edit-In-Place (EIP), and Read-Only views."
+    "  - Safely coexists with CNote (priority 20) and VPWL Visual Editor (50)."
+    "  - Run propPlusOpen() in CIW to open Property+ directly anytime."
+    "  - Run propPlusUninstall() in CIW to restore stock Virtuoso UI cleanly."
+  ) "\n")
+)
+
+procedure(propPlusShowHelp()
+  let((txt)
+    txt = propPlusHelpText()
+    printf("\n=== Property+ Help ===\n%s\n\n" txt)
+    when(propPlusUiReadyP() && isCallable('hiDisplayAppDBox)
+      errset(hiDisplayAppDBox(
+        ?name         'propPlusHelpBox
+        ?dboxBanner   "Property+ - Help"
+        ?dboxText     txt
+        ?dialogType   if(boundp('hicInformationDialog) then hicInformationDialog else 3)
+        ?dialogStyle  'modeless
+        ?buttonLayout 'Close
+      ))
+    )
+    t
+  )
+)
+
+;; ----------------------------------------------------------------------------
+;; 9. AwesomeSkills Unified Menu & Standalone Fallback (Calibre / PDK Safe)
+;; ----------------------------------------------------------------------------
+
+procedure(propPlusUnifiedMenuItems()
+  let((syncLbl modeLbl)
+    syncLbl = sprintf(nil "Auto-Sync Edits on Switch [%s]"
+      if(propPlusAutoSync then "ON" else "OFF"))
+    modeLbl = sprintf(nil "Default 'q' Target [%s]"
+      if(propPlusDefaultMode == "property_plus" then "Property+" else "Standard Q"))
+    list(
+      list('propPlusItemOpen "Open Property+ (Selected / CellView)" "propPlusOpen()")
+      'sep
+      list('submenu 'propPlusSettingsSub "Settings"
+        list(
+          list('propPlusItemAutoSync syncLbl "propPlusToggleAutoSync()")
+          list('propPlusItemDefMode  modeLbl "propPlusToggleDefaultMode()")
+          list('propPlusItemRefresh  "Refresh Hooks / Button" "propPlusRefresh()")
+          list('propPlusItemStatus   "Status..." "propPlusShowStatus()")
+          'sep
+          list('propPlusItemDisable  "Disable This Skill" "avsDefer(\"avsDisableSkill('property_plus)\")")
+        )
+      )
+    )
+  )
+)
+
+procedure(propPlusEnsureStandaloneMenu()
+  prog((syncLbl modeLbl items)
+    unless(propPlusUiReadyP() && isCallable('hiCreatePulldownMenu) && isCallable('hiCreateMenuItem)
+      return(nil)
+    )
+    when(boundp('propPlusMenu) && propPlusMenu && isCallable('hiIsMenu) && car(errset(hiIsMenu(propPlusMenu)))
+      propPlusSyncMenuLabels()
+      return(propPlusMenu)
+    )
+    syncLbl = sprintf(nil "Auto-Sync Edits on Switch [%s]"
+      if(propPlusAutoSync then "ON" else "OFF"))
+    modeLbl = sprintf(nil "Default 'q' Target [%s]"
+      if(propPlusDefaultMode == "property_plus" then "Property+" else "Standard Q"))
+    items = list(
+      hiCreateMenuItem(?name 'propPlusItemOpen     ?itemText "Open Property+ (Selected / CellView)" ?callback "propPlusOpen()")
+      hiCreateSeparatorMenuItem(?name 'propPlusSep1)
+      hiCreateMenuItem(?name 'propPlusItemAutoSync ?itemText syncLbl ?callback "propPlusToggleAutoSync()")
+      hiCreateMenuItem(?name 'propPlusItemDefMode  ?itemText modeLbl ?callback "propPlusToggleDefaultMode()")
+      hiCreateMenuItem(?name 'propPlusItemRefresh  ?itemText "Refresh Hooks / Button" ?callback "propPlusRefresh()")
+      hiCreateMenuItem(?name 'propPlusItemStatus   ?itemText "Status..." ?callback "propPlusShowStatus()")
+      hiCreateSeparatorMenuItem(?name 'propPlusSep2)
+      hiCreateMenuItem(?name 'propPlusItemHelp     ?itemText "Help / About..." ?callback "propPlusShowHelp()")
+      hiCreateMenuItem(?name 'propPlusItemUninst   ?itemText "Uninstall Property+" ?callback "hiRegTimer(\"propPlusUninstall()\" 0)")
+    )
+    car(errset(hiCreatePulldownMenu('propPlusMenu "Property+" items)))
+    return(if(boundp('propPlusMenu) then propPlusMenu else nil))
+  )
+)
+
+procedure(propPlusMenuTrigger(args)
+  let((menu vt saved orig multi origMenus)
+    if(!propPlusState->installed || propPlusState->useAvsMenu then
+      nil
+    else
+      menu = propPlusEnsureStandaloneMenu()
+      vt = if(listp(args) && stringp(args->viewType) then args->viewType else "schematic")
+      saved = assoc(vt propPlusState->origMenuTrigs)
+      orig = if(saved then cadr(saved) else nil)
+      multi = if(saved then cadddr(saved) else t)
+      if(!multi && orig && orig != 'propPlusMenuTrigger && isCallable(orig) then
+        origMenus = funcall(orig args)
+        cond(
+          (!listp(origMenus) list(menu))
+          (member(menu origMenus) || member('propPlusMenu origMenus) origMenus)
+          (t append(origMenus list(menu)))
+        )
+      else
+        if(menu then list(menu) else nil)
+      )
+    )
+  )
+)
+
+procedure(propPlusRemoveStandaloneMenu()
+  let((s ai ka km kp saved wins menus idx)
+    s = propPlusState
+    when(isCallable('deGetAppInfo) && isCallable('deUnRegUserTriggers) && isCallable('deRegUserTriggers)
+      foreach(vt '("schematic" "schematicSymbol")
+        ai = car(errset(deGetAppInfo(vt)))
+        when(ai && (ai->userMenuTrigger == 'propPlusMenuTrigger || member('propPlusMenuTrigger ai->userMenuTrigList))
+          saved = assoc(vt s->origMenuTrigs)
+          ka = or(copy(ai->userAppTrigList) when(ai->userAppTrigger list(ai->userAppTrigger)))
+          km = or(
+            remove('propPlusMenuTrigger copy(ai->userMenuTrigList))
+            when(ai->userMenuTrigger && ai->userMenuTrigger != 'propPlusMenuTrigger list(ai->userMenuTrigger))
+            when(saved copy(caddr(saved)))
+          )
+          kp = or(copy(ai->userPostInstallTrigList) when(ai->userPostInstallTrigger list(ai->userPostInstallTrigger)))
+          errset(deUnRegUserTriggers(vt))
+          foreach(tr ka when(tr errset(deRegUserTriggers(vt tr nil nil))))
+          foreach(tr km when(tr errset(deRegUserTriggers(vt nil tr nil))))
+          foreach(tr kp when(tr errset(deRegUserTriggers(vt nil nil tr))))
+        )
+      )
+    )
+    s->triggersSaved = nil
+    s->origMenuTrigs = nil
+    when(isCallable('hiGetWindowList) && isCallable('hiGetBannerMenus) && isCallable('hiDeleteBannerMenu)
+      wins = car(errset(hiGetWindowList()))
+      foreach(w wins
+        menus = car(errset(hiGetBannerMenus(w)))
+        when(listp(menus) && (idx = propPlusIdx('propPlusMenu menus))
+          errset(hiDeleteBannerMenu(w idx))
+        )
+      )
+    )
+    when(boundp('propPlusMenu) && propPlusMenu && isCallable('hiIsMenu) && isCallable('hiDeleteMenu) &&
+         car(errset(hiIsMenu(propPlusMenu)))
+      errset(hiDeleteMenu(propPlusMenu))
+      propPlusMenu = nil
+    )
+    t
+  )
+)
+
+procedure(propPlusRemoveStandaloneBindKeys()
+  let((s cur)
+    s = propPlusState
+    when(isCallable('hiGetBindKey) && isCallable('hiSetBindKey)
+      foreach(e s->origBindKeys
+        when(stringp(car(e)) && stringp(cadr(e))
+          cur = car(errset(hiGetBindKey(car(e) "<Key>q")))
+          when(cur == "propPlusStandaloneQ()"
+            errset(hiSetBindKey(car(e) "<Key>q" cadr(e)))
+          )
+        )
+      )
+    )
+    s->bindkeysSaved = nil
+    s->origBindKeys = nil
+    t
+  )
+)
+
+;; ----------------------------------------------------------------------------
+;; 10. Install / Enable / Disable / Uninstall Lifecycle
+;; ----------------------------------------------------------------------------
+
+procedure(propPlusInstall()
+  let((s useAvsMenu useAvsQ menu ai curT curL origT multi wins menus hIdx
+       raw trimmed prefixes saved orig)
+    s = propPlusState
+    useAvsMenu = and(boundp('avsUnifiedMenuActive) avsUnifiedMenuActive isCallable('avsRegisterSkill))
+    useAvsQ = and(boundp('avsUnifiedMenuActive) avsUnifiedMenuActive isCallable('avsRegisterQHandler))
+    s->installed = t
+    s->switching = nil
+
+    if(useAvsMenu then
+      propPlusRemoveStandaloneMenu()
+      s->useAvsMenu = t
+      avsRegisterSkill(list(nil
+        'id          'property_plus
+        'label       "Property+"
+        'version     "1.0"
+        'description "In-place geQuerySelSet() toggle inside standard 'q' properties"
+        'itemsFn     'propPlusUnifiedMenuItems
+        'enableFn    'propPlusEnable
+        'disableFn   'propPlusDisable
+        'helpText    propPlusHelpText()
+        'viewTypes   list("schematic" "schematicSymbol")
+        'enabled     t
+      ))
+    else
+      s->useAvsMenu = nil
+      when(propPlusUiReadyP()
+        menu = propPlusEnsureStandaloneMenu()
+        when(isCallable('deGetAppInfo) && isCallable('deRegUserTriggers)
+          foreach(vt '("schematic" "schematicSymbol")
+            ai = car(errset(deGetAppInfo(vt)))
+            when(ai
+              curT = ai->userMenuTrigger
+              curL = ai->userMenuTrigList
+              unless(assoc(vt s->origMenuTrigs)
+                origT = if(curT && curT != 'propPlusMenuTrigger then curT else nil)
+                s->origMenuTrigs = cons(
+                  list(vt origT remove('propPlusMenuTrigger copy(curL)) t)
+                  s->origMenuTrigs
+                )
+              )
+              unless(curT == 'propPlusMenuTrigger || member('propPlusMenuTrigger curL)
+                errset(deRegUserTriggers(vt nil 'propPlusMenuTrigger nil))
+              )
+              ai = car(errset(deGetAppInfo(vt)))
+              origT = cadr(assoc(vt s->origMenuTrigs))
+              multi = if(origT then (member(origT ai->userMenuTrigList) != nil) else t)
+              s->origMenuTrigs = cons(
+                list(vt origT caddr(assoc(vt s->origMenuTrigs)) multi)
+                setof(e s->origMenuTrigs car(e) != vt)
+              )
+            )
+          )
+          s->triggersSaved = t
+        )
+        when(menu && isCallable('hiGetWindowList) && isCallable('hiGetBannerMenus) && isCallable('hiInsertBannerMenu)
+          wins = car(errset(hiGetWindowList()))
+          foreach(w wins
+            when(propPlusIsSchematicWindow(w)
+              menus = car(errset(hiGetBannerMenus(w)))
+              when(listp(menus) && !member('propPlusMenu menus)
+                hIdx = propPlusIdx('ciwvHelpMenu menus)
+                errset(hiInsertBannerMenu(w menu if(hIdx then hIdx else length(menus))))
+              )
+            )
+          )
+        )
+      )
+    )
+
+    if(useAvsQ then
+      propPlusRemoveStandaloneBindKeys()
+      s->useAvsQ = t
+      avsRegisterQHandler('property_plus 'propPlusHandleQ 90)
+    else
+      s->useAvsQ = nil
+      when(propPlusUiReadyP() && isCallable('hiGetBindKey) && isCallable('hiSetBindKey)
+        if(isCallable('hiGetBindKeyPrefixList) then
+          raw = car(errset(hiGetBindKeyPrefixList()))
+          trimmed = mapcar('propPlusTrim setof(p raw stringp(p)))
+          prefixes = setof(c '("Schematics" "Schematics XL" "Schematics_XL" "Symbol" "Symbol XL") member(c trimmed))
+        else
+          prefixes = '("Schematics")
+        )
+        when(null(prefixes) prefixes = '("Schematics"))
+        unless(s->bindkeysSaved
+          saved = nil
+          foreach(pref prefixes
+            orig = car(errset(hiGetBindKey(pref "<Key>q")))
+            when(stringp(orig) && orig != "propPlusStandaloneQ()"
+              saved = cons(list(pref orig) saved)
+            )
+          )
+          s->origBindKeys = reverse(saved)
+          s->bindkeysSaved = t
+        )
+        foreach(pref prefixes
+          errset(hiSetBindKey(pref "<Key>q" "propPlusStandaloneQ()"))
+        )
+      )
+    )
+
+    propPlusEnsureSchFormButton()
+    printf("Property+ installed (%s).\n"
+      if(useAvsMenu then "press 'q' and click Property+, or use AwesomeSkills -> Property+"
+        else "press 'q' and click Property+, or use Property+ menu"))
+    t
+  )
+)
+
+procedure(propPlusEnable()
+  propPlusInstall()
+)
+
+procedure(propPlusDisable()
+  let((s)
+    s = propPlusState
+    s->installed = nil
+    s->switching = nil
+    s->pendingToPe = nil
+    s->pendingToSch = nil
+    propPlusUnhookSchMapCB()
+    propPlusStripPeButtons()
+    when(s->useAvsQ && isCallable('avsUnregisterQHandler)
+      errset(avsUnregisterQHandler('property_plus))
+    )
+    propPlusRemoveStandaloneBindKeys()
+    propPlusRemoveStandaloneMenu()
+    when(s->useAvsMenu && isCallable('avsMarkSkillDisabled)
+      errset(avsMarkSkillDisabled('property_plus))
+    )
+    s->useAvsQ = nil
+    s->useAvsMenu = nil
+    t
+  )
+)
+
+procedure(propPlusUninstall()
+  propPlusDisable()
+  printf("Property+ uninstalled cleanly.\n")
+  t
+)
+
+propPlusInstall()

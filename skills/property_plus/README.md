@@ -1,0 +1,88 @@
+# Property+
+
+![compat IC 6.1+ / 23.1 / 25.1+](https://img.shields.io/badge/compat-IC%206.1%2B%20%2F%2023.1%20%2F%2025.1%2B-0969da?style=flat)
+![tested on IC 25.1](https://img.shields.io/badge/tested%20on-IC%2025.1-2ea44f?style=flat)
+
+**English** | [简体中文](README.zh-CN.md)
+
+A **single-file, pure-SKILL** productivity plugin that embeds Cadence Virtuoso's hidden low-level property editor (**`geQuerySelSet()`**) right inside the native Schematic & Symbol **`q`** (`Edit Object Properties`) dialog as a clean **`Property+`** button — with seamless **in-place bidirectional switching** (`Property+` ↔ `Standard Q`) and **unified state synchronization**.
+
+| Label Color Remapping (`layer` LPP) & `Standard Q` Toggle | Seamless `Property+` Button in `q` & Instance Raw Attributes |
+| :---: | :---: |
+| ![Property+ Label Color Remapping](assets/property_plus_label.png) | ![Property+ Instance & Standard Q](assets/property_plus_inst.png) |
+
+---
+
+## Why `Property+`?
+
+Normally, Cadence Virtuoso's **`geQuerySelSet()`** has to be typed manually in the CIW every time you want to inspect or edit low-level OpenAccess attributes that the standard Schematic/Symbol `q` form hides. **`Property+`** brings it straight into your daily `q` workflow:
+
+- **Color-code schematic & symbol notes/labels**: Remap any label's **`layer`** (Layer-Purpose Pair, e.g., `text/drawing` → `hilite/drawing`, `annotate/drawing`, `pin/drawing`, `device/drawing`) right from `q` — `schCheck` stays 100% clean `(0 0)`.
+- **Unlock hidden object attributes**: Edit **`orient`** (`R0`/`R90`/`MY`/...), **`xy`**, **`mag`**, **`labelType`** (`normalLabel`/`NLPLabel`/`ILLabel`), **`purpose`**, **`status`**, **`points`**, and raw DB **`Properties`** on labels, instances, pins, wires, and shapes.
+- **Edit what stock `q` skips**: Open raw shapes (e.g., `annotate/drawing` rectangles/lines where stock `Edit Object Properties` shows `none`) or click `Property+` with **nothing selected** to open the **CellView Property Editor** (`nlAction="ignore"`, `schType="border"`, `DBUPerUU`, etc.).
+
+---
+
+## Quick Start
+
+Load via the unified **`AwesomeVirtuosoSkills`** loader (recommended — docks into **`AwesomeSkills → Property+`**), or load standalone in Virtuoso CIW / `~/.cdsinit`:
+
+```lisp
+;; Unified loader (recommended)
+load("/path/to/AwesomeVirtuosoSkills/loader.il")
+
+;; Or standalone single-file load
+load("/path/to/AwesomeVirtuosoSkills/skills/property_plus/property_plus.il")
+```
+
+### Daily Workflow
+1. Select any label, note, instance, wire, pin, or shape in a **Schematic** or **Symbol** window (or select nothing for CellView properties) and press **`q`**.
+2. Click **`Property+`** at the top-right of `Edit Object Properties` → switches **in-place** (exact same screen coordinates, no stacked windows) to Cadence's raw Property Editor (`geQuerySelSet()`), automatically syncing all pending edits.
+3. Remap `layer` (color), tweak `orient`/`xy`/`mag`/attributes, or add/modify/delete raw DB properties.
+4. Click **`OK`** to finish, or click **`Standard Q`** at the top-right of `Property+` to switch back **in-place** to `Edit Object Properties` with all shared and exclusive settings unified.
+
+---
+
+## Key Features
+
+### 1. In-Place Switching & Unified State Sync
+- **Zero-Drift Positioning**: Switching `Standard Q` ↔ `Property+` replaces the active dialog at the **exact same `(x, y)` screen position** — no window jumping or stacked popups.
+- **Unified Bidirectional State Sync (`Auto-Sync Edits on Switch [ON]`, default)**:
+  - **Standard Q → Property+**: Pending edits on shared fields (`Note Text`→`theLabel`, `Height`→`height`, `Font`→`labelFont`, `Justification`→`justify`, `Drafting`→`isDrafted`, `Overbar`→`isOverbar`, `Instance Name`→`Name`, `Library/Cell/View`, CDF parameters, display settings, and user properties) are cleanly applied via Cadence's native validation callbacks before opening `Property+`. Validation errors abort the switch safely without data loss.
+  - **Property+ → Standard Q**: Pending edits on shared and exclusive attributes (`layer`/color, `theLabel`, `height`, `font`, `justify`, `orient`, `xy`, `mag`, `Name`, added/modified/deleted DB properties) are cleanly applied before reopening `Standard Q`, including an automatic workaround for Cadence's `Instance Property Editor` `'Name'` attribute rename warning.
+  - **Zero-Dirty Untouched Switch**: If you only inspect properties without editing anything, switching uses `hiFormCancel` — leaving `modifiedCounter` untouched.
+  - **Optional Non-Commit Mode (`Auto-Sync [OFF]`)**: Cancels the source dialog without writing to the database and transfers common field values directly in memory between both dialogs.
+
+### 2. Full Virtuoso Workflow Safety
+- **Multi-Selection & `Previous`/`Next` Preservation**: When multiple objects are selected and you step to object #N in `Edit Object Properties`, clicking `Property+` opens **one** clean editor for object #N (instead of flooding the screen with N stacked windows), preserves your full canvas selection, restores `Apply To` scope, and navigates right back to object #N when returning to `Standard Q`.
+- **Edit-In-Place (EIP) & Symbol Views**: Works seamlessly inside hierarchical Edit-In-Place sub-cells (`geSwitch` / `X`) and `schematicSymbol` windows (including `"Symbol"` and `"Symbol XL"` `<Key>q` bindkeys).
+- **Read-Only Safe**: Automatically detects read-only cellviews (`mode == "r"`) and switches cleanly with zero `*WARNING*` / `*Error*` messages.
+- **Seamless Coexistence**:
+  - Registers on the shared `<Key>q` dispatcher at **priority 90** (cleanly after `CNote = 20` and `VPWL Visual Editor = 50`).
+  - Automatically detects `Visual PWL Editor...` when editing `analogLib/vpwl`/`vpwlf` Raw CDF and repositions `Property+` neatly underneath with zero overlap.
+  - Preserves Calibre, PDK, and all other menus/triggers.
+
+---
+
+## Minimalist Menu (`AwesomeSkills → Property+`)
+
+| Menu Item | Action |
+|---|---|
+| `Open Property+ (Selected / CellView)` | Opens `geQuerySelSet()` directly for the current selection (or CellView if empty), with the `Standard Q` button injected. |
+| `Settings → Auto-Sync Edits on Switch [ON/OFF]` | Toggle automatic apply-and-sync on switch (default `ON`) vs. memory-only shared field transfer (`OFF`). |
+| `Settings → Default 'q' Target [Standard Q / Property+]` | Choose whether pressing `q` opens `Standard Q` first (default) or `Property+` directly. |
+| `Settings → Refresh Hooks / Button` | Idempotently re-syncs the injected button and `<Key>q` hook. |
+| `Settings → Status...` | Displays current configuration, active hooks, and selection state. |
+| `Settings → Disable This Skill` | Cleanly removes all injected buttons, restores `_mapCB`, and unregisters hooks (`Manage Skills [ON]/[OFF]` compatible). |
+| `Help / About...` | Opens pure-ASCII native Cadence quick-reference dialog. |
+
+### CIW Commands
+- `propPlusOpen()` — Open `Property+` (or switch in-place if `Edit Object Properties` is open).
+- `propPlusUninstall()` — Cleanly remove all buttons, hooks, bindkeys, and menus.
+
+---
+
+## Compatibility & Notes
+
+- **Virtuoso Versions**: Pure SKILL (`hiCreateButton`, `hiInsertItemToLayout` with legacy 2D `hiAddField` fallback), pure ASCII native UI text, compatible with **IC6.1+ / IC23.1 / IC25.1+ / IC26.1** in both Dark and Light themes without touching DRM (`drSetPacket`) or persistent dotfiles.
+- **Tip on Label Layer Color & `schCheck`**: Non-connectivity display layers such as `hilite/drawing`, `annotate/drawing`, `device/drawing`, and `pin/drawing` remap label colors cleanly with `schCheck => (0 0)`. Avoid remapping plain note text onto `wire/drawing` if the label overlaps a wire net, as Virtuoso treats labels on wire layers as connectivity labels.

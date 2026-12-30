@@ -9,7 +9,7 @@
 ## Skills
 
 <details open>
-<summary><strong>Schematic&amp;Symbols</strong> &nbsp;<code>2</code></summary>
+<summary><strong>Schematic&amp;Symbols</strong> &nbsp;<code>3</code></summary>
 
 <br>
 
@@ -42,6 +42,19 @@
       Automatic compatibility layer for Chinese schematic notes — one portable OA format that auto-renders as multi-font anti-aliased IC25.1+ native TrueType across 8 configurable OA slots (<code>geAddHilightLabel</code> + per-note hybrid overlay) or pre-IC25.1 external TTF vector overlays (read-only safe, live-toggleable), with borderless unselected notes + native selection highlight, live borderless yellow cursor placement preview, native <code>Shift+N</code>/<code>N</code>/<code>q</code>/<code>m</code>/<code>c</code>/<code>Del</code>/<code>u</code> workflows, dark UTF-8 GTK3/Tkinter editor with unified Font / TTF Slot manager, and <code>schCheck</code>-clean ASCII fallbacks.<br><br>
       <a href="skills/cn_note/README.md">Docs</a> &middot;
       <a href="skills/cn_note/cn_note.il"><code>cn_note.il</code></a>
+    </td>
+  </tr>
+  <tr>
+    <td width="340" align="center">
+      <a href="skills/property_plus/README.md">
+        <img src="skills/property_plus/assets/property_plus_label.png" width="320" alt="Property+">
+      </a>
+    </td>
+    <td valign="top">
+      <b><a href="skills/property_plus/README.md">Property+</a></b> &nbsp;<img src="https://img.shields.io/badge/compat-IC%206.1%2B%20%2F%2023.1%20%2F%2025.1%2B-0969da?style=flat" alt="compat IC 6.1+ / 23.1 / 25.1+" align="absmiddle"> <img src="https://img.shields.io/badge/tested%20on-IC%2025.1-2ea44f?style=flat" alt="tested on IC 25.1" align="absmiddle"><br><br>
+      Embeds Virtuoso's hidden raw property editor (<code>geQuerySelSet()</code>) as a one-click <b>Property+</b> toggle right inside the native Schematic &amp; Symbol <code>q</code> dialog — remap label/shape colors via LPP (<code>layer</code>), tweak <code>orient</code>/<code>xy</code>/<code>mag</code>/<code>labelType</code>/raw DB properties, inspect raw shapes or CellView properties on empty selection, and toggle back to <b>Standard Q</b> in-place with unified state synchronization, multi-selection tracking, Edit-In-Place &amp; read-only safety, and zero overlap with <code>VPWL Visual Editor</code> or <code>CNote</code>.<br><br>
+      <a href="skills/property_plus/README.md">Docs</a> &middot;
+      <a href="skills/property_plus/property_plus.il"><code>property_plus.il</code></a>
     </td>
   </tr>
 </table>
@@ -82,7 +95,7 @@ load("/path/to/AwesomeVirtuosoSkills/loader.il")
   avsDisabledSkills = '(cn_note)
   load("/path/to/AwesomeVirtuosoSkills/loader.il")
   ```
-- **Shared `<Key>q` Dispatcher**: Coordinates `q` interception cleanly across multiple plugins (`CNote`, `VPWL Visual Editor`, and future tools) in any load/disable order while passing through to stock `Edit Object Properties`.
+- **Shared `<Key>q` Dispatcher**: Coordinates `q` interception cleanly across multiple plugins (`CNote`, `VPWL Visual Editor`, `Property+`, and future tools) in any load/disable order while passing through to stock `Edit Object Properties`.
 - **Built-in Native Help Popups**: Open `About AwesomeSkills (Help)...` or any skill's `Help / About...` for concise native Cadence dialog quick-reference cards, or run `avsUninstall()` to restore the stock UI cleanly.
 
 ---
