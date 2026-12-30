@@ -41,9 +41,14 @@ JUSTIFY_CHOICES = [
     "lowerRight", "centerRight", "upperRight",
 ]
 ORIENT_CHOICES = ["R0", "R90", "R180", "R270", "MX", "MY"]
+V2_ENGINE_ITEMS = [
+    ("auto", "auto (IC25.1+ 原生TTF / 老版本矢量)"),
+    ("native", "native (IC25.1+ 原生 TrueType)"),
+    ("overlay", "overlay (Pre-IC25.1 矢量 + 无插件提示)"),
+]
 V2_STYLE_ITEMS = [
-    ("stroke", "stroke (单线矢量)"),
-    ("solid", "solid (实心粗体)"),
+    ("stroke", "stroke (单线矢量 / 原生常规)"),
+    ("solid", "solid (实心粗体 / 原生粗体)"),
 ]
 V2_COLOR_ITEMS = [
     ("white", "white (白)"),
@@ -231,6 +236,9 @@ def normalize_config(mode: str, raw: dict) -> dict:
     }
 
     if mode == "v2":
+        engine = str(raw.get("engine", "auto") or "auto").strip().lower()
+        if engine not in ("auto", "native", "overlay"):
+            engine = "auto"
         fonts = raw.get("fonts", None)
         if not isinstance(fonts, list) or not fonts:
             fonts = ["sarasa-regular", "sarasa-bold"]
@@ -250,6 +258,7 @@ def normalize_config(mode: str, raw: dict) -> dict:
             color = "white"
         fallback = str(raw.get("fallback", DEFAULT_V2_FALLBACK) or DEFAULT_V2_FALLBACK)
         cfg.update({
+            "engine": engine,
             "fonts": fonts,
             "font": font,
             "style": style,
@@ -290,9 +299,13 @@ def build_result_sexp(mode: str, result: dict) -> str:
         else:
             reg_sexp = "nil"
         fallback_str = result.get("fallback", DEFAULT_V2_FALLBACK) or DEFAULT_V2_FALLBACK
+        engine_str = str(result.get("engine", "auto") or "auto").strip().lower()
+        if engine_str not in ("auto", "native", "overlay"):
+            engine_str = "auto"
         parts = [
             "(ok t)",
             f"(text {skill_quote(text_esc)})",
+            f"(engine {skill_quote(engine_str)})",
             f"(font {skill_quote(str(result['font']))})",
             f"(style {skill_quote(str(result['style']))})",
             f"(color {skill_quote(str(result['color']))})",
@@ -386,6 +399,13 @@ def run_gtk_gui(cfg: dict, auto_submit_ms=None, test_text=None):
     if not ok_init:
         raise RuntimeError("GTK3 display initialization failed")
 
+    gtk_settings = Gtk.Settings.get_default()
+    if gtk_settings is not None:
+        try:
+            gtk_settings.set_property("gtk-application-prefer-dark-theme", True)
+        except Exception:
+            pass
+
     mode = cfg["mode"]
     action = cfg["action"]
     is_edit = (action == "edit")
@@ -398,26 +418,62 @@ def run_gtk_gui(cfg: dict, auto_submit_ms=None, test_text=None):
     result_holder = {"result": None}
     registered_fonts = {}  # key -> (key, path, ttcIdx)
 
-    # Scoped high-contrast dark CSS (.cn-dialog only, keeping native FileChooser/menus intact)
+    # High-contrast dark CSS for dialog, popup combo menus, and disabled states
     css = b"""
     window.cn-dialog { background-color: #2b2d30; color: #e8eaed; }
     window.cn-dialog label { color: #dfe1e5; }
+    window.cn-dialog label:disabled { color: #888c94; }
     window.cn-dialog label.cn-status { color: #9aa0a6; font-size: 11px; }
     window.cn-dialog label.cn-hint { color: #9aa0a6; font-size: 11px; }
     window.cn-dialog label.cn-error { color: #ff8a80; font-weight: bold; }
     window.cn-dialog textview { font-family: "Sarasa UI SC", "Noto Sans CJK SC", "Sans"; font-size: 13pt; }
     window.cn-dialog textview text { background-color: #1e1f22; color: #f1f3f4; caret-color: #6ab0ff; }
     window.cn-dialog entry { background-image: none; background-color: #1e1f22; color: #f1f3f4; border: 1px solid #55585a; caret-color: #6ab0ff; }
+    window.cn-dialog entry:disabled { background-color: #242629; color: #888c94; border-color: #3f4247; }
     window.cn-dialog button { background-image: none; background-color: #3c3f41; color: #f1f3f4; border: 1px solid #5a5d61; box-shadow: none; text-shadow: none; }
     window.cn-dialog button:hover { background-color: #4b4f52; }
     window.cn-dialog button:active { background-color: #2e3033; }
+    window.cn-dialog button:disabled { background-color: #303236; color: #888c94; border-color: #42454a; }
     window.cn-dialog button label { color: #f1f3f4; }
+    window.cn-dialog button:disabled label { color: #888c94; }
     window.cn-dialog combobox button.combo { background-image: none; background-color: #1e1f22; color: #f1f3f4; border: 1px solid #55585a; }
     window.cn-dialog combobox button.combo:hover { background-color: #2a2c30; }
+    window.cn-dialog combobox button.combo:disabled { background-color: #242629; color: #888c94; border-color: #3f4247; }
     window.cn-dialog combobox cellview { color: #f1f3f4; }
+    window.cn-dialog combobox:disabled cellview,
+    window.cn-dialog combobox button.combo:disabled cellview { color: #888c94; }
     window.cn-dialog button.suggested-action { background-image: none; background-color: #3574f0; color: #ffffff; border: 1px solid #4c86f7; font-weight: bold; }
     window.cn-dialog button.suggested-action:hover { background-color: #4280f5; }
     window.cn-dialog button.suggested-action label { color: #ffffff; }
+    menu, .menu, window.popup, window.popup menu, popover, popover.menu {
+        background-image: none;
+        background-color: #2b2d30;
+        color: #f0f2f5;
+        border: 1px solid #4a4d52;
+    }
+    menu menuitem, .menu menuitem, window.popup menuitem, popover menuitem {
+        background-image: none;
+        background-color: transparent;
+        color: #f0f2f5;
+    }
+    menu menuitem label, .menu menuitem label,
+    menu menuitem cellview, .menu menuitem cellview,
+    window.popup menuitem label, window.popup menuitem cellview,
+    popover menuitem label, popover menuitem cellview {
+        color: #f0f2f5;
+    }
+    menu menuitem:hover, .menu menuitem:hover,
+    window.popup menuitem:hover, popover menuitem:hover {
+        background-image: none;
+        background-color: #2b79d7;
+        color: #ffffff;
+    }
+    menu menuitem:hover label, .menu menuitem:hover label,
+    menu menuitem:hover cellview, .menu menuitem:hover cellview,
+    window.popup menuitem:hover label, window.popup menuitem:hover cellview,
+    popover menuitem:hover label, popover menuitem:hover cellview {
+        color: #ffffff;
+    }
     """
     provider = Gtk.CssProvider()
     try:
@@ -432,7 +488,7 @@ def run_gtk_gui(cfg: dict, auto_submit_ms=None, test_text=None):
 
     win = Gtk.Window(title=title)
     win.get_style_context().add_class("cn-dialog")
-    win.set_default_size(600, 520 if mode == "v2" else 490)
+    win.set_default_size(620, 560 if mode == "v2" else 490)
     win.set_border_width(12)
     win.set_position(Gtk.WindowPosition.CENTER)
 
@@ -510,9 +566,20 @@ def run_gtk_gui(cfg: dict, auto_submit_ms=None, test_text=None):
     row = 0
     widgets = {}
 
+    v2_overlay_widgets = []
+
     if mode == "v2":
+        # Render Engine selector (top of v2 parameters)
+        grid.attach(make_lbl("渲染引擎:"), 0, row, 1, 1)
+        eng_cb = make_combo(V2_ENGINE_ITEMS, cfg["engine"])
+        eng_cb.set_hexpand(True)
+        grid.attach(eng_cb, 1, row, 3, 1)
+        widgets["engine"] = eng_cb
+        row += 1
+
         # Font dropdown + "注册 .ttf..." button
-        grid.attach(make_lbl("外部字体:"), 0, row, 1, 1)
+        font_lbl = make_lbl("外部字体:")
+        grid.attach(font_lbl, 0, row, 1, 1)
         font_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         font_cb = Gtk.ComboBoxText()
         font_list = list(cfg["fonts"])
@@ -528,6 +595,7 @@ def run_gtk_gui(cfg: dict, auto_submit_ms=None, test_text=None):
         font_box.pack_end(reg_btn, False, False, 0)
         grid.attach(font_box, 1, row, 3, 1)
         widgets["font"] = font_cb
+        v2_overlay_widgets.extend([font_lbl, font_cb, reg_btn])
         row += 1
 
         # Style & Color
@@ -537,11 +605,13 @@ def run_gtk_gui(cfg: dict, auto_submit_ms=None, test_text=None):
         grid.attach(style_cb, 1, row, 1, 1)
         widgets["style"] = style_cb
 
-        grid.attach(make_lbl("颜色:"), 2, row, 1, 1)
+        color_lbl = make_lbl("颜色:")
+        grid.attach(color_lbl, 2, row, 1, 1)
         color_cb = make_combo(V2_COLOR_ITEMS, cfg["color"])
         color_cb.set_hexpand(True)
         grid.attach(color_cb, 3, row, 1, 1)
         widgets["color"] = color_cb
+        v2_overlay_widgets.extend([color_lbl, color_cb])
         row += 1
     else:
         # v1 Mode & Native Font Style
@@ -603,13 +673,23 @@ def run_gtk_gui(cfg: dict, auto_submit_ms=None, test_text=None):
     row += 1
 
     if mode == "v2":
-        grid.attach(make_lbl("无插件提示:"), 0, row, 1, 1)
+        fb_lbl = make_lbl("无插件提示:")
+        grid.attach(fb_lbl, 0, row, 1, 1)
         fb_entry = Gtk.Entry()
         fb_entry.set_text(cfg["fallback"])
         fb_entry.set_hexpand(True)
         grid.attach(fb_entry, 1, row, 3, 1)
         widgets["fallback"] = fb_entry
+        v2_overlay_widgets.extend([fb_lbl, fb_entry])
         row += 1
+
+        def sync_v2_engine_sensitivity(*_args):
+            en_overlay = (widgets["engine"].get_active_id() != "native")
+            for w in v2_overlay_widgets:
+                w.set_sensitive(en_overlay)
+
+        widgets["engine"].connect("changed", sync_v2_engine_sensitivity)
+        sync_v2_engine_sensitivity()
 
     # Inline error / info line
     err_lbl = Gtk.Label(label="")
@@ -692,6 +772,7 @@ def run_gtk_gui(cfg: dict, auto_submit_ms=None, test_text=None):
         if mode == "v2":
             sel_font = widgets["font"].get_active_id() or cfg["font"]
             res.update({
+                "engine": widgets["engine"].get_active_id() or "auto",
                 "font": sel_font,
                 "style": widgets["style"].get_active_id() or "stroke",
                 "color": widgets["color"].get_active_id() or "white",
@@ -765,7 +846,7 @@ def run_tk_gui(cfg: dict, auto_submit_ms=None, test_text=None):
 
     root = tk.Tk()
     root.title(title)
-    root.geometry("620x540" if mode == "v2" else "620x510")
+    root.geometry("640x580" if mode == "v2" else "620x510")
     root.minsize(520, 440)
 
     bg_main = "#2b2d30"
@@ -782,6 +863,7 @@ def run_tk_gui(cfg: dict, auto_submit_ms=None, test_text=None):
         pass
     style.configure("TFrame", background=bg_main)
     style.configure("TLabel", background=bg_main, foreground=fg_main, font=("Sarasa UI SC", 10))
+    style.configure("Dim.TLabel", background=bg_main, foreground="#888c94", font=("Sarasa UI SC", 10))
     style.configure("Muted.TLabel", background=bg_main, foreground=fg_muted, font=("Sarasa UI SC", 9))
     style.configure("Err.TLabel", background=bg_main, foreground=fg_err, font=("Sarasa UI SC", 10, "bold"))
     style.configure(
@@ -796,8 +878,8 @@ def run_tk_gui(cfg: dict, auto_submit_ms=None, test_text=None):
     )
     style.map(
         "TButton",
-        background=[("active", "#4b4f52"), ("pressed", "#2e3033")],
-        foreground=[("active", "#ffffff")],
+        background=[("disabled", "#303236"), ("active", "#4b4f52"), ("pressed", "#2e3033")],
+        foreground=[("disabled", "#888c94"), ("active", "#ffffff")],
     )
     style.configure(
         "Accent.TButton",
@@ -830,9 +912,10 @@ def run_tk_gui(cfg: dict, auto_submit_ms=None, test_text=None):
     )
     style.map(
         "TCombobox",
-        fieldbackground=[("readonly", bg_input), ("focus", bg_input), ("!disabled", bg_input)],
-        background=[("readonly", "#3c3f41"), ("active", "#4b4f52")],
-        foreground=[("readonly", "#f1f3f4"), ("!disabled", "#f1f3f4")],
+        fieldbackground=[("disabled", "#242629"), ("readonly", bg_input), ("focus", bg_input), ("!disabled", bg_input)],
+        background=[("disabled", "#303236"), ("readonly", "#3c3f41"), ("active", "#4b4f52")],
+        foreground=[("disabled", "#888c94"), ("readonly", "#f1f3f4"), ("!disabled", "#f1f3f4")],
+        arrowcolor=[("disabled", "#6e727a"), ("!disabled", "#dfe1e5")],
         selectbackground=[("readonly", bg_input)],
         selectforeground=[("readonly", "#f1f3f4")],
     )
@@ -842,13 +925,18 @@ def run_tk_gui(cfg: dict, auto_submit_ms=None, test_text=None):
         foreground="#f1f3f4",
         insertcolor="#6ab0ff",
         bordercolor="#55585a",
-        selectbackground="#3574f0",
+        selectbackground="#2b79d7",
         selectforeground="#ffffff",
         font=("Sarasa UI SC", 10),
     )
-    root.option_add("*TCombobox*Listbox.background", bg_input)
-    root.option_add("*TCombobox*Listbox.foreground", "#f1f3f4")
-    root.option_add("*TCombobox*Listbox.selectBackground", "#3574f0")
+    style.map(
+        "TEntry",
+        fieldbackground=[("disabled", "#242629")],
+        foreground=[("disabled", "#888c94")],
+    )
+    root.option_add("*TCombobox*Listbox.background", "#2b2d30")
+    root.option_add("*TCombobox*Listbox.foreground", "#f0f2f5")
+    root.option_add("*TCombobox*Listbox.selectBackground", "#2b79d7")
     root.option_add("*TCombobox*Listbox.selectForeground", "#ffffff")
     root.option_add("*TCombobox*Listbox.font", ("Sarasa UI SC", 10))
 
@@ -914,8 +1002,19 @@ def run_tk_gui(cfg: dict, auto_submit_ms=None, test_text=None):
     vars_map = {}
     err_var = tk.StringVar(value="")
 
+    tk_v2_overlay_labels = []
+    tk_v2_overlay_combos = []
+    tk_v2_overlay_normal = []
+
     if mode == "v2":
-        ttk.Label(grid, text="外部字体:").grid(row=row, column=0, sticky="e", padx=(0, 6), pady=4)
+        ttk.Label(grid, text="渲染引擎:").grid(row=row, column=0, sticky="e", padx=(0, 6), pady=4)
+        eng_cb, eng_var, eng_map = make_mapped_combo(grid, V2_ENGINE_ITEMS, cfg["engine"])
+        eng_cb.grid(row=row, column=1, columnspan=3, sticky="ew", pady=4)
+        vars_map["engine"] = (eng_var, eng_map)
+        row += 1
+
+        font_lbl = ttk.Label(grid, text="外部字体:")
+        font_lbl.grid(row=row, column=0, sticky="e", padx=(0, 6), pady=4)
         font_list = list(cfg["fonts"])
         font_var = tk.StringVar(value=cfg["font"])
         font_sub = ttk.Frame(grid)
@@ -941,8 +1040,12 @@ def run_tk_gui(cfg: dict, auto_submit_ms=None, test_text=None):
                 font_var.set(fkey)
                 err_var.set("")
 
-        ttk.Button(font_sub, text="注册 .ttf...", command=on_reg_ttf).pack(side="right", padx=(6, 0))
+        reg_btn = ttk.Button(font_sub, text="注册 .ttf...", command=on_reg_ttf)
+        reg_btn.pack(side="right", padx=(6, 0))
         vars_map["font"] = font_var
+        tk_v2_overlay_labels.append(font_lbl)
+        tk_v2_overlay_combos.append(font_cb)
+        tk_v2_overlay_normal.append(reg_btn)
         row += 1
 
         ttk.Label(grid, text="渲染风格:").grid(row=row, column=0, sticky="e", padx=(0, 6), pady=4)
@@ -950,10 +1053,13 @@ def run_tk_gui(cfg: dict, auto_submit_ms=None, test_text=None):
         st_cb.grid(row=row, column=1, sticky="ew", padx=(0, 12), pady=4)
         vars_map["style"] = (st_var, st_map)
 
-        ttk.Label(grid, text="颜色:").grid(row=row, column=2, sticky="e", padx=(0, 6), pady=4)
+        color_lbl = ttk.Label(grid, text="颜色:")
+        color_lbl.grid(row=row, column=2, sticky="e", padx=(0, 6), pady=4)
         co_cb, co_var, co_map = make_mapped_combo(grid, V2_COLOR_ITEMS, cfg["color"])
         co_cb.grid(row=row, column=3, sticky="ew", pady=4)
         vars_map["color"] = (co_var, co_map)
+        tk_v2_overlay_labels.append(color_lbl)
+        tk_v2_overlay_combos.append(co_cb)
         row += 1
     else:
         ttk.Label(grid, text="渲染模式:").grid(row=row, column=0, sticky="e", padx=(0, 6), pady=4)
@@ -1006,11 +1112,31 @@ def run_tk_gui(cfg: dict, auto_submit_ms=None, test_text=None):
     row += 1
 
     if mode == "v2":
-        ttk.Label(grid, text="无插件提示:").grid(row=row, column=0, sticky="e", padx=(0, 6), pady=4)
+        fb_lbl = ttk.Label(grid, text="无插件提示:")
+        fb_lbl.grid(row=row, column=0, sticky="e", padx=(0, 6), pady=4)
         fb_var = tk.StringVar(value=cfg["fallback"])
-        ttk.Entry(grid, textvariable=fb_var).grid(row=row, column=1, columnspan=3, sticky="ew", pady=4)
+        fb_entry = ttk.Entry(grid, textvariable=fb_var)
+        fb_entry.grid(row=row, column=1, columnspan=3, sticky="ew", pady=4)
         vars_map["fallback"] = fb_var
+        tk_v2_overlay_labels.append(fb_lbl)
+        tk_v2_overlay_normal.append(fb_entry)
         row += 1
+
+        def sync_tk_engine_state(_ev=None):
+            e_var, e_map = vars_map["engine"]
+            is_native = (e_map.get(e_var.get(), "auto") == "native")
+            lbl_style = "Dim.TLabel" if is_native else "TLabel"
+            cb_state = "disabled" if is_native else "readonly"
+            w_state = "disabled" if is_native else "normal"
+            for lb in tk_v2_overlay_labels:
+                lb.configure(style=lbl_style)
+            for cb in tk_v2_overlay_combos:
+                cb.configure(state=cb_state)
+            for w in tk_v2_overlay_normal:
+                w.configure(state=w_state)
+
+        eng_cb.bind("<<ComboboxSelected>>", sync_tk_engine_state)
+        sync_tk_engine_state()
 
     ttk.Label(outer, textvariable=err_var, style="Err.TLabel").pack(anchor="w", pady=(2, 4))
 
@@ -1039,9 +1165,11 @@ def run_tk_gui(cfg: dict, auto_submit_ms=None, test_text=None):
         }
         if mode == "v2":
             sel_font = vars_map["font"].get() or cfg["font"]
+            eng_v, eng_m = vars_map["engine"]
             st_v, st_m = vars_map["style"]
             co_v, co_m = vars_map["color"]
             res.update({
+                "engine": eng_m.get(eng_v.get(), "auto"),
                 "font": sel_font,
                 "style": st_m.get(st_v.get(), "stroke"),
                 "color": co_m.get(co_v.get(), "white"),
@@ -1109,9 +1237,14 @@ def run_self_test() -> int:
         assert all(32 <= ord(c) <= 126 for c in quoted), f"Non-ASCII in quoted: {quoted!r}"
         assert "\n" not in quoted and "\r" not in quoted
     # Check v2 + v1 sexp formatting
+    assert normalize_config("v2", {})["engine"] == "auto"
+    assert normalize_config("v2", {"engine": "native"})["engine"] == "native"
+    assert normalize_config("v2", {"engine": "overlay"})["engine"] == "overlay"
+    assert normalize_config("v2", {"engine": "bogus"})["engine"] == "auto"
     s_v2 = build_result_sexp("v2", {
         "ok": True,
         "text": "中文\n测试",
+        "engine": "native",
         "font": "sarasa-regular",
         "style": "stroke",
         "color": "white",
@@ -1123,6 +1256,7 @@ def run_self_test() -> int:
         "registerFont": ("my-font", "/tmp/My Font.ttf", 0),
     })
     assert "\n" not in s_v2 and all(32 <= ord(c) <= 126 for c in s_v2)
+    assert '(engine "native")' in s_v2, f"Missing engine in s_v2: {s_v2}"
     s_v1 = build_result_sexp("v1", {
         "ok": True,
         "text": "中文\n测试",

@@ -728,7 +728,8 @@ procedure(cnV2ReadNotePropsSafe(lbl)
         'font funcall(gp "cnV2Font" "sarasa-regular")
         'style funcall(gp "cnV2Style" "stroke")
         'color funcall(gp "cnV2Color" "white")
-        'height (if numberp(lbl~>height) then lbl~>height else funcall(gp "cnV2Height" 0.1))
+        'backend funcall(gp "cnV2Backend" "overlay")
+        'height let((ph) ph = funcall(gp "cnV2Height" nil) if(numberp(ph) && ph > 0.0 then float(ph) else if(numberp(lbl~>height) && lbl~>height > 0.0 then float(lbl~>height) else 0.1)))
         'justify (if stringp(lbl~>justify) then lbl~>justify else funcall(gp "cnV2Justify" "lowerLeft"))
         'orient (if stringp(lbl~>orient) then lbl~>orient else funcall(gp "cnV2Orient" "R0"))
         'lineSpacing funcall(gp "cnV2LineSpacing" 1.25)
@@ -823,13 +824,16 @@ procedure(cnV2RenderCellView(cv @optional (allowIpc t))
       cnV2InitDefaultFonts()
     )
 
-    ; Scan cv~>shapes for v2 fallback labels only (avoid double-counting bboxRects!).
-    notes = nil
-    foreach(s car(errset(cv~>shapes))
-      when(cnV2IsV2LabelSafe(s)
-        props = cnV2ReadNotePropsSafe(s)
-        when(props
-          notes = cons(list(s props) notes)
+    ; Scan cv~>shapes for v2 labels (skip native-backend labels when IC25.1+ Native TTF is ready!).
+    let((natReady)
+      natReady = and(isCallable('cnV2NativeIsReady) car(errset(cnV2NativeIsReady())))
+      notes = nil
+      foreach(s car(errset(cv~>shapes))
+        when(cnV2IsV2LabelSafe(s)
+          props = cnV2ReadNotePropsSafe(s)
+          when(props && !(props->backend == "native" && natReady)
+            notes = cons(list(s props) notes)
+          )
         )
       )
     )

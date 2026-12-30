@@ -53,7 +53,7 @@ procedure(cnV2CellViewNoteFingerprint(cv)
           p = cnV2ReadNoteProps(s)
           when(p
             items = cons(
-              list(s p->xy p->orient p->justify p->height
+              list(s p->backend p->xy p->orient p->justify p->height
                    p->text p->font p->style p->color p->lineSpacing p->fallback)
               items
             )
@@ -406,6 +406,9 @@ procedure(cnV2EnablePlugin()
   when(isCallable('cnV2InitDefaultFonts) && null(cnV2ListFonts())
     car(errset(cnV2InitDefaultFonts()))
   )
+  when(isCallable('cnV2NativeAutoInit)
+    car(errset(cnV2NativeAutoInit()))
+  )
   cnV2RegisterHooks()
   cnV2AttachToOpenWindows()
   when(isCallable('cnV2RegisterWithLoader)
@@ -490,6 +493,10 @@ procedure(cnV2Uninstall()
       cnV2BBoxTable = makeTable('cnV2BBoxTable nil)
     )
 
+    ;; Restore IC25.1+ fontsOverride* / FONTCONFIG_FILE if we modified them
+    when(isCallable('cnV2NativeRestoreEnvironment)
+      car(errset(cnV2NativeRestoreEnvironment()))
+    )
     ;; Restore fallback LPP visibility so stock fallback notices reappear cleanly
     when(isCallable('cnV2RestoreAllFallbackVisibility)
       car(errset(cnV2RestoreAllFallbackVisibility()))

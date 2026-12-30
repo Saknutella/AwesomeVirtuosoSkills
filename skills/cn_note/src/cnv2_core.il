@@ -40,6 +40,10 @@ unless(boundp('cnV2PreviewFallback)
   cnV2PreviewFallback = nil
 )
 
+unless(boundp('cnV2RenderEngine)
+  cnV2RenderEngine = 'auto
+)
+
 ;; ----------------------------------------------------------------------------
 ;; Pure-SKILL UTF-8 <-> Unicode Codepoint Codec
 ;; ----------------------------------------------------------------------------
@@ -565,13 +569,206 @@ procedure(cnV2CoreNormalizeColor(color)
   )
 )
 
-procedure(cnV2WriteNoteProps(lbl @key text font style color height justify orient lineSpacing fallback)
+procedure(cnV2NormalizeEngine(engine)
+  let((e)
+    e = cond(
+      (null(engine) "auto")
+      (symbolp(engine) lowerCase(symbolToString(engine)))
+      (stringp(engine) lowerCase(engine))
+      (t "auto")
+    )
+    cond(
+      (strncmp(e "native" 6) == 0  'native)
+      (strncmp(e "overlay" 7) == 0 'overlay)
+      (t                           'auto)
+    )
+  )
+)
+
+;; Resolve effective rendering engine: 'native (IC25.1+ Native TrueType) or 'overlay (Pre-IC25.1 Vector).
+procedure(cnV2ResolveEngine(@optional (requested nil))
+  let((req)
+    req = if(requested != nil then cnV2NormalizeEngine(requested) else cnV2NormalizeEngine(cnV2RenderEngine))
+    cond(
+      (req == 'native  'native)
+      (req == 'overlay 'overlay)
+      (t
+        if(isCallable('cnV2NativeIsReady) && car(errset(cnV2NativeIsReady())) then
+          'native
+        else
+          'overlay
+        )
+      )
+    )
+  )
+)
+
+procedure(cnV2WrapAsciiNotice(text maxCols maxLines)
+  let((words lines cur w nextCand)
+    if(!stringp(text) || strlen(text) <= maxCols || maxLines <= 1 then
+      if(stringp(text) && strlen(text) > maxCols then substring(text 1 maxCols) else (if stringp(text) then text else "[CN]"))
+    else
+      words = parseString(text " \t\n\r")
+      lines = nil
+      cur = ""
+      foreach(w words
+        when(length(lines) < maxLines
+          if(strlen(cur) == 0 then
+            cur = if(strlen(w) > maxCols then substring(w 1 maxCols) else w)
+          else
+            nextCand = strcat(cur " " w)
+            if(strlen(nextCand) <= maxCols then
+              cur = nextCand
+            else
+              lines = cons(cur lines)
+              if(length(lines) < maxLines then
+                cur = if(strlen(w) > maxCols then substring(w 1 maxCols) else w)
+              else
+                cur = ""
+              )
+            )
+          )
+        )
+      )
+      when(strlen(cur) > 0 && length(lines) < maxLines
+        lines = cons(cur lines)
+      )
+      if(dtpr(lines) then buildString(reverse(lines) "\n") else "[CN]")
+    )
+  )
+)
+
+;; Fit hidden fallbackLabel strictly inside boxBBox so figGroup~>bBox == bboxRect~>bBox
+;; with ZERO overhang across all 9 justifications & 6 orientations, while keeping
+;; lbl~>height >= 1 DBU (never 0.0!) so stock no-SKILL Virtuoso still displays it!
+procedure(cnV2FitFallbackLabelInBox(lbl boxBBox)
+  prog((cv dbu minH bx0 by0 bx1 by1 boxW boxH xy ox oy
+        i lbb lx0 ly0 lx1 ly1 curH ratio availL availR availD availU
+        needL needR needD needU lw lh newH newDbu
+        ori rot90 spanW spanH maxCols maxLines fb cand)
+    unless(lbl && isCallable('dbobjectp) && dbobjectp(lbl) && dtpr(boxBBox) && length(boxBBox) == 2
+      return(nil)
+    )
+    cv = car(errset(lbl~>cellView))
+    dbu = when(cv car(errset(cv~>DBUPerUU)))
+    unless(numberp(dbu) && dbu > 0 dbu = 160.0)
+    dbu = float(dbu)
+    minH = 1.0 / dbu
+
+    bx0 = float(min(caar(boxBBox) caadr(boxBBox)))
+    bx1 = float(max(caar(boxBBox) caadr(boxBBox)))
+    by0 = float(min(cadar(boxBBox) cadadr(boxBBox)))
+    by1 = float(max(cadar(boxBBox) cadadr(boxBBox)))
+    boxW = max(minH bx1 - bx0)
+    boxH = max(minH by1 - by0)
+
+    xy = car(errset(lbl~>xy))
+    unless(dtpr(xy) && numberp(car(xy)) && numberp(cadr(xy))
+      return(nil)
+    )
+    ox = float(car(xy))
+    oy = float(cadr(xy))
+
+    ;; Step 1: Shrink lbl~>height proportionally (clamped to >= 1 DBU so never 0.0!)
+    for(i 1 4
+      lbb = car(errset(lbl~>bBox))
+      when(dtpr(lbb) && length(lbb) == 2
+        lx0 = float(min(caar(lbb) caadr(lbb)))
+        lx1 = float(max(caar(lbb) caadr(lbb)))
+        ly0 = float(min(cadar(lbb) cadadr(lbb)))
+        ly1 = float(max(cadar(lbb) cadadr(lbb)))
+        when(lx0 >= bx0 - 1e-6 && ly0 >= by0 - 1e-6 && lx1 <= bx1 + 1e-6 && ly1 <= by1 + 1e-6
+          return(t)
+        )
+        curH = car(errset(lbl~>height))
+        unless(numberp(curH) && curH > 0.0 curH = minH)
+        availL = max(1e-6 ox - bx0)
+        availR = max(1e-6 bx1 - ox)
+        availD = max(1e-6 oy - by0)
+        availU = max(1e-6 by1 - oy)
+        needL = ox - lx0
+        needR = lx1 - ox
+        needD = oy - ly0
+        needU = ly1 - oy
+        ratio = 1.0
+        when(needL > 1e-6 ratio = min(ratio availL / needL))
+        when(needR > 1e-6 ratio = min(ratio availR / needR))
+        when(needD > 1e-6 ratio = min(ratio availD / needD))
+        when(needU > 1e-6 ratio = min(ratio availU / needU))
+        lw = lx1 - lx0
+        lh = ly1 - ly0
+        when(lw > 1e-6 ratio = min(ratio boxW / lw))
+        when(lh > 1e-6 ratio = min(ratio boxH / lh))
+        when(ratio >= 0.99 ratio = 0.5)
+        newDbu = max(1 fix(curH * ratio * 0.88 * dbu))
+        newH = float(newDbu) / dbu
+        when(abs(newH - curH) < 1e-7
+          ;; Already at 1 DBU floor — break to Step 2 compact notice wrap
+          i = 4
+        )
+        errset(lbl~>height = newH)
+      )
+    )
+
+    ;; Check if 1-DBU height already fits strictly inside boxBBox
+    lbb = car(errset(lbl~>bBox))
+    when(dtpr(lbb) && length(lbb) == 2
+      lx0 = float(min(caar(lbb) caadr(lbb)))
+      lx1 = float(max(caar(lbb) caadr(lbb)))
+      ly0 = float(min(cadar(lbb) cadadr(lbb)))
+      ly1 = float(max(cadar(lbb) cadadr(lbb)))
+      when(lx0 >= bx0 - 1e-6 && ly0 >= by0 - 1e-6 && lx1 <= bx1 + 1e-6 && ly1 <= by1 + 1e-6
+        return(t)
+      )
+    )
+
+    ;; Step 2: For ultra-short notes (e.g. 1-2 chars at h=0.0625/0.1), wrap/compact displayed
+    ;; fallback text at 1 DBU so it fits 100% strictly inside boxBBox while staying readable!
+    ;; (Full fallback string remains preserved in cnV2Fallback property.)
+    errset(lbl~>height = minH)
+    ori = car(errset(lbl~>orient))
+    rot90 = or(ori == "R90" ori == "R270" ori == "MXR90" ori == "MYR90")
+    spanW = if(rot90 then boxH else boxW)
+    spanH = if(rot90 then boxW else boxH)
+    maxCols = max(4 fix((spanW * 0.85) / (0.80 * minH)))
+    maxLines = max(1 fix((spanH * 0.85) / (1.50 * minH)))
+    fb = car(errset(lbl~>theLabel))
+    cand = cnV2WrapAsciiNotice(fb maxCols maxLines)
+    errset(lbl~>theLabel = cand)
+
+    ;; Final verification; if still overhanging (extreme tiny box), fall back to concise "[CN]" / "."
+    foreach(shortStr list("[CNNote]" "[CN]" ".")
+      lbb = car(errset(lbl~>bBox))
+      when(dtpr(lbb) && length(lbb) == 2
+        lx0 = float(min(caar(lbb) caadr(lbb)))
+        lx1 = float(max(caar(lbb) caadr(lbb)))
+        ly0 = float(min(cadar(lbb) cadadr(lbb)))
+        ly1 = float(max(cadar(lbb) cadadr(lbb)))
+        when(lx0 >= bx0 - 1e-6 && ly0 >= by0 - 1e-6 && lx1 <= bx1 + 1e-6 && ly1 <= by1 + 1e-6
+          return(t)
+        )
+        errset(lbl~>theLabel = shortStr)
+      )
+    )
+    return(t)
+  )
+)
+
+procedure(cnV2WriteNoteProps(lbl @key text font style color height justify orient lineSpacing fallback backend engine)
   prog((textStr styleStr colorStr)
     unless(lbl && isCallable('dbobjectp) && dbobjectp(lbl)
       return(nil)
     )
     errset(dbReplaceProp(lbl "cnV2Magic" "string" "cnfont_v2"))
-    errset(dbReplaceProp(lbl "cnV2Version" "string" "2.0"))
+    errset(dbReplaceProp(lbl "cnV2Version" "string" "2.1"))
+    when(backend != nil
+      errset(dbReplaceProp(lbl "cnV2Backend" "string"
+        if(symbolp(backend) then symbolToString(backend) else backend)))
+    )
+    when(engine != nil
+      errset(dbReplaceProp(lbl "cnV2Engine" "string"
+        symbolToString(cnV2NormalizeEngine(engine))))
+    )
     when(text != nil
       textStr = if(stringp(text) then text else cnV2CodepointsToUtf8(text))
       errset(dbReplaceProp(lbl "cnV2Text" "string" textStr))
@@ -607,22 +804,41 @@ procedure(cnV2WriteNoteProps(lbl @key text font style color height justify orien
 )
 
 procedure(cnV2ReadNoteProps(obj)
-  prog((lbl text font style color height justify orient lineSpacing fallback xy oaH oaJ oaO oaLbl)
+  prog((lbl text font style color height pH justify orient lineSpacing fallback
+        backend engine xy oaH oaJ oaO oaLbl)
     lbl = cnV2ResolveNoteLabel(obj)
     unless(lbl
       return(nil)
     )
-    text = cnV2GetPropVal(lbl "cnV2Text" "")
-    unless(stringp(text) text = "")
+    backend = cnV2GetPropVal(lbl "cnV2Backend" nil)
+    unless(stringp(backend) && member(backend list("native" "overlay"))
+      backend = "overlay"
+    )
+    engine = cnV2GetPropVal(lbl "cnV2Engine" nil)
+    unless(stringp(engine) && member(engine list("auto" "native" "overlay"))
+      engine = backend
+    )
+
+    text = cnV2GetPropVal(lbl "cnV2Text" nil)
+    unless(stringp(text)
+      oaLbl = car(errset(lbl~>theLabel))
+      text = if(backend == "native" && stringp(oaLbl) then oaLbl else "")
+    )
     font = cnV2GetPropVal(lbl "cnV2Font" "sarasa-regular")
     unless(stringp(font) && strlen(font) > 0 font = "sarasa-regular")
     style = cnV2CoreNormalizeStyle(cnV2GetPropVal(lbl "cnV2Style" "stroke"))
     color = cnV2CoreNormalizeColor(cnV2GetPropVal(lbl "cnV2Color" "white"))
 
-    ;; Prefer live OA attributes for xy / height / justify / orient so native Move/Rotate stays synced
+    ;; CRITICAL: Prefer cnV2Height property (NOT shrunk overlay fallback lbl~>height!),
+    ;; while reading live OA xy / justify / orient so native m/Shift+M/c/r stay synced.
     xy = car(errset(lbl~>xy))
+    pH = cnV2GetPropVal(lbl "cnV2Height" nil)
     oaH = car(errset(lbl~>height))
-    height = if(numberp(oaH) && oaH > 0.0 then float(oaH) else float(cnV2GetPropVal(lbl "cnV2Height" 0.1)))
+    height = cond(
+      (numberp(pH) && pH > 0.0 float(pH))
+      (numberp(oaH) && oaH > 0.0 float(oaH))
+      (t 0.1)
+    )
     oaJ = car(errset(lbl~>justify))
     justify = if(stringp(oaJ) && strlen(oaJ) > 0 then oaJ else cnV2GetPropVal(lbl "cnV2Justify" "lowerLeft"))
     oaO = car(errset(lbl~>orient))
@@ -634,11 +850,13 @@ procedure(cnV2ReadNoteProps(obj)
     fallback = cnV2GetPropVal(lbl "cnV2Fallback" nil)
     unless(stringp(fallback) && strlen(fallback) > 0
       oaLbl = car(errset(lbl~>theLabel))
-      fallback = if(stringp(oaLbl) && strlen(oaLbl) > 0 then oaLbl else cnV2DefaultFallback)
+      fallback = if(backend == "overlay" && stringp(oaLbl) && strlen(oaLbl) > 0 then oaLbl else cnV2DefaultFallback)
     )
 
     return(list(nil
       'isV2 t
+      'backend backend
+      'engine engine
       'text text
       'font font
       'style style
@@ -703,8 +921,10 @@ procedure(cnV2CreateNote(cv pt text
                          @key (height 0.1) (font "sarasa-regular")
                               (style "stroke") (color "white")
                               (justify "lowerLeft") (orient "R0")
-                              (lineSpacing 1.25) (fallback nil) (allowIpc t))
-  prog((lpp boxLpp noticeText textStr styleStr colorStr lbl paddedBB rect fg fgName)
+                              (lineSpacing 1.25) (fallback nil)
+                              (engine nil) (allowIpc t))
+  prog((reqEng effEng oaFont lpp boxLpp noticeText textStr styleStr colorStr
+        lbl paddedBB rect fg fgName)
     unless(cv && isCallable('dbobjectp) && dbobjectp(cv)
       warn("cnV2CreateNote: invalid or nil cellView\n")
       return(nil)
@@ -731,8 +951,40 @@ procedure(cnV2CreateNote(cv pt text
 
     textStr = if(stringp(text) then text else cnV2CodepointsToUtf8(text))
     noticeText = if(stringp(fallback) && strlen(fallback) > 0 then fallback else cnV2DefaultFallback)
-    lpp = cnV2ResolveFallbackLpp(cv)
+    reqEng = if(engine != nil then cnV2NormalizeEngine(engine) else cnV2NormalizeEngine(cnV2RenderEngine))
+    effEng = cnV2ResolveEngine(reqEng)
 
+    ;; ------------------------------------------------------------------
+    ;; Engine A: IC25.1+ Native TrueType OA Label (crisp native CJK!)
+    ;; ------------------------------------------------------------------
+    when(effEng == 'native
+      oaFont = if(styleStr == "solid" then "roman" else "stick")
+      lbl = car(errset(dbCreateLabel(cv list("text" "drawing") pt textStr justify orient oaFont float(height))))
+      unless(lbl
+        warn("cnV2CreateNote: dbCreateLabel failed in native mode\n")
+        return(nil)
+      )
+      errset(lbl~>isOverbar = nil)
+      cnV2WriteNoteProps(lbl
+        ?text textStr
+        ?font font
+        ?style styleStr
+        ?color colorStr
+        ?height float(height)
+        ?justify justify
+        ?orient orient
+        ?lineSpacing float(lineSpacing)
+        ?fallback noticeText
+        ?backend "native"
+        ?engine reqEng)
+      cnV2RefreshAfterMutation(cv allowIpc)
+      return(lbl)
+    )
+
+    ;; ------------------------------------------------------------------
+    ;; Engine B: Pre-IC25.1 External TTF Vector Overlay + Tight FigGroup
+    ;; ------------------------------------------------------------------
+    lpp = cnV2ResolveFallbackLpp(cv)
     lbl = car(errset(dbCreateLabel(cv lpp pt noticeText justify orient "stick" float(height))))
     unless(lbl
       warn("cnV2CreateNote: dbCreateLabel failed on lpp=%L\n" lpp)
@@ -749,10 +1001,10 @@ procedure(cnV2CreateNote(cv pt text
       ?justify justify
       ?orient orient
       ?lineSpacing float(lineSpacing)
-      ?fallback noticeText)
+      ?fallback noticeText
+      ?backend "overlay"
+      ?engine reqEng)
 
-    ;; Compute tight DBU-snapped padded bbox and wrap (fallbackLabel + bboxRect) in a figGroup
-    ;; so native click/box-select, m/Shift+M move, c copy, Del delete, and u undo work seamlessly!
     paddedBB = if(isCallable('cnV2ComputeNoteBBox) then
                  car(errset(cnV2ComputeNoteBBox(cv lbl allowIpc)))
                else
@@ -761,6 +1013,9 @@ procedure(cnV2CreateNote(cv pt text
     unless(dtpr(paddedBB)
       paddedBB = cnV2FallbackBBox(pt height)
     )
+
+    ;; Fit hidden fallbackLabel strictly inside paddedBB so fg~>bBox == bboxRect~>bBox!
+    cnV2FitFallbackLabelInBox(lbl paddedBB)
 
     fg = nil
     when(isCallable('dbCreateRect) && isCallable('dbCreateFigGroup) && isCallable('dbAddFigToFigGroup)
@@ -789,8 +1044,9 @@ procedure(cnV2CreateNote(cv pt text
 
 procedure(cnV2EditNote(obj
                        @key text height font style color justify orient
-                            lineSpacing fallback (allowIpc t))
-  prog((lbl fg rect props cv newText newH newFont newStyle newColor newJust newOrient newLS newFb newBB)
+                            lineSpacing fallback engine (allowIpc t))
+  prog((lbl fg rect props cv newText newH newFont newStyle newColor newJust newOrient newLS newFb
+        curBackend reqEng targetEff oaFont newBB newObj)
     lbl = cnV2ResolveNoteLabel(obj)
     unless(lbl
       warn("cnV2EditNote: object is not a cnfont_v2 note\n")
@@ -814,6 +1070,55 @@ procedure(cnV2EditNote(obj
     newLS = if(numberp(lineSpacing) && lineSpacing > 0.0 then float(lineSpacing) else props->lineSpacing)
     newFb = if(stringp(fallback) && strlen(fallback) > 0 then fallback else props->fallback)
 
+    curBackend = if(props->backend == "native" then 'native else 'overlay)
+    reqEng = if(engine != nil then cnV2NormalizeEngine(engine) else cnV2NormalizeEngine(props->engine))
+    targetEff = if(engine != nil then cnV2ResolveEngine(reqEng) else curBackend)
+
+    ;; Cross-engine conversion ('native <-> 'overlay) at exact same anchor: create new first, then delete old
+    when(targetEff != curBackend
+      newObj = cnV2CreateNote(cv props->xy newText
+        ?height newH
+        ?font newFont
+        ?style newStyle
+        ?color newColor
+        ?justify newJust
+        ?orient newOrient
+        ?lineSpacing newLS
+        ?fallback newFb
+        ?engine targetEff
+        ?allowIpc allowIpc)
+      when(newObj
+        cnV2DeleteNote(if(fg then fg else lbl))
+      )
+      return(newObj)
+    )
+
+    ;; In-place update for Native TrueType label
+    when(curBackend == 'native
+      oaFont = if(newStyle == "solid" then "roman" else "stick")
+      errset(lbl~>theLabel = newText)
+      errset(lbl~>height = newH)
+      errset(lbl~>justify = newJust)
+      errset(lbl~>orient = newOrient)
+      errset(lbl~>font = oaFont)
+      errset(lbl~>isOverbar = nil)
+      cnV2WriteNoteProps(lbl
+        ?text newText
+        ?font newFont
+        ?style newStyle
+        ?color newColor
+        ?height newH
+        ?justify newJust
+        ?orient newOrient
+        ?lineSpacing newLS
+        ?fallback newFb
+        ?backend "native"
+        ?engine reqEng)
+      cnV2RefreshAfterMutation(cv allowIpc)
+      return(lbl)
+    )
+
+    ;; In-place update for Overlay figGroup note (update bboxRect + re-fit fallbackLabel strictly inside!)
     errset(lbl~>theLabel = newFb)
     errset(lbl~>height = newH)
     errset(lbl~>justify = newJust)
@@ -829,13 +1134,17 @@ procedure(cnV2EditNote(obj
       ?justify newJust
       ?orient newOrient
       ?lineSpacing newLS
-      ?fallback newFb)
+      ?fallback newFb
+      ?backend "overlay"
+      ?engine reqEng)
 
-    ;; Recompute & update selectable bboxRect in place if present
-    when(rect && isCallable('cnV2ComputeNoteBBox)
+    when(isCallable('cnV2ComputeNoteBBox)
       newBB = car(errset(cnV2ComputeNoteBBox(cv lbl allowIpc)))
       when(dtpr(newBB)
-        errset(rect~>bBox = newBB)
+        when(rect
+          errset(rect~>bBox = newBB)
+        )
+        cnV2FitFallbackLabelInBox(lbl newBB)
       )
     )
 
@@ -1019,8 +1328,18 @@ procedure(cnV2CountNotesInCv(cv)
 )
 
 procedure(cnV2Status(@optional (silent nil))
-  let((ver previewStr fStat fontsList fontLine ipcAvail pyExe cv noteCnt cvDesc lines msg)
+  let((ver previewStr fStat fontsList fontLine ipcAvail pyExe cv noteCnt cvDesc
+       reqEng effEng natDiag natLine lines msg)
     ver = cnV2GetVersionString()
+    reqEng = cnV2NormalizeEngine(cnV2RenderEngine)
+    effEng = cnV2ResolveEngine(reqEng)
+    natDiag = if(isCallable('cnV2NativeDiagnose) then car(errset(cnV2NativeDiagnose())) else nil)
+    natLine = if(natDiag then
+                sprintf(nil "supported=%L vfSafe=%L ready=%L (%s)"
+                  natDiag->supported natDiag->vfSafe natDiag->ready natDiag->reason)
+              else
+                "(cnv2_native.il not loaded)"
+              )
     previewStr = if(cnV2PreviewFallback then "ON (showing stock fallback labels)" else "OFF (showing external TTF overlays)")
     fontsList = if(isCallable('cnV2ListFonts) then car(errset(cnV2ListFonts())) else nil)
     fontLine = if(fontsList then buildString(fontsList ", ") else "(none registered)")
@@ -1048,10 +1367,11 @@ procedure(cnV2Status(@optional (silent nil))
     )
 
     lines = list(
-      "=== CNFont v2 Status (Pre-IC25.1 Pure-SKILL External-Font Plugin) ==="
+      "=== CN Note Status (Unified IC25.1+ Native TTF / Pre-IC25.1 Vector Overlay) ==="
       sprintf(nil "Root Dir         : %s" cnV2RootDir)
       sprintf(nil "Virtuoso         : %s" ver)
-      "API Compatibility: Pre-IC25.1 (IC6.1 / IC23.1+, ZERO IC25.1 APIs)"
+      sprintf(nil "Render Engine    : %s -> %s" symbolToString(reqEng) symbolToString(effEng))
+      sprintf(nil "Native TTF Engine: %s" natLine)
       sprintf(nil "Fallback LPP     : %L (alt: %L)" cnV2FallbackLpp cnV2FallbackLppAlt)
       sprintf(nil "Select Box LPP   : %L (alt: %L)" cnV2BoxLpp cnV2BoxLppAlt)
       sprintf(nil "Fallback Preview : %s" previewStr)

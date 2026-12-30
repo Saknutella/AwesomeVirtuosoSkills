@@ -1260,7 +1260,7 @@ let((selfPath parts dir entry rec enabledCnt)
       'label          "CN Note"
       'path           "skills/cn_note/cn_note.il"
       'defaultEnabled t
-      'description    "Pre-IC25.1 pure-SKILL external TTF Chinese annotation plugin"
+      'description    "Unified IC25.1+ Native TrueType / Pre-IC25.1 External TTF Chinese notes"
     )
   )
 

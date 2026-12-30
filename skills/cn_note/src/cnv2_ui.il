@@ -42,12 +42,68 @@ procedure(cnV2UiAvailable()
   )
 )
 
+procedure(cnV2UiEngineToStr(eng)
+  let((low)
+    cond(
+      (eng == 'native "native")
+      (eng == 'overlay "overlay")
+      (eng == 'auto "auto")
+      (stringp(eng)
+        low = lowerCase(eng)
+        cond(
+          (strncmp(low "native" 6) == 0 "native")
+          (strncmp(low "overlay" 7) == 0 "overlay")
+          (t "auto")
+        )
+      )
+      (t "auto")
+    )
+  )
+)
+
+procedure(cnV2UiEngineToSym(eng)
+  let((str)
+    str = cnV2UiEngineToStr(eng)
+    cond(
+      (str == "native" 'native)
+      (str == "overlay" 'overlay)
+      (t 'auto)
+    )
+  )
+)
+
+procedure(cnV2UiEngineLabel(eng)
+  let((str)
+    str = cnV2UiEngineToStr(eng)
+    cond(
+      (str == "native"  "Native (IC25.1+)")
+      (str == "overlay" "Overlay (Pre-IC25.1)")
+      (t                "Auto")
+    )
+  )
+)
+
+procedure(cnV2UiEngineChoiceToKey(choice)
+  cnV2UiEngineToStr(choice)
+)
+
+procedure(cnV2UiKeyToEngineChoice(eng)
+  let((str)
+    str = cnV2UiEngineToStr(eng)
+    cond(
+      (str == "native"  "Native (IC25.1+ TrueType)")
+      (str == "overlay" "Overlay (Pre-IC25.1 Vector)")
+      (t                "Auto (Native / Overlay)")
+    )
+  )
+)
+
 procedure(cnV2UiStyleChoiceToKey(choice)
   if(stringp(choice) && strncmp(lowerCase(choice) "solid" 5) == 0 then "solid" else "stroke")
 )
 
 procedure(cnV2UiKeyToStyleChoice(key)
-  if(cnV2CoreNormalizeStyle(key) == "solid" then "solid (Bold Fill)" else "stroke (Stick Vector)")
+  if(cnV2CoreNormalizeStyle(key) == "solid" then "solid (Bold Fill / Native Bold)" else "stroke (Stick Vector / Native Regular)")
 )
 
 procedure(cnV2UiHeightToPreset(h)
@@ -73,23 +129,78 @@ procedure(cnV2UiFontChoices()
   )
 )
 
-procedure(cnV2UiRuntimeSummary()
-  let((prevTag fs)
-    prevTag = if(cnV2PreviewFallback then "Fallback Preview ON" else "External TTF Overlays ON")
-    fs = cnV2UiFontChoices()
-    sprintf(nil "Pre-IC25.1 Plugin | %s | Fonts: %d" prevTag length(fs))
+procedure(cnV2UiShortVersionTag()
+  let((raw hit is251)
+    is251 = and(isCallable('cnV2VersionAtLeast) car(errset(cnV2VersionAtLeast(25 1))))
+    if(!is251 then
+      "Pre-IC25.1"
+    else
+      raw = if(isCallable('cnV2GetVersionString) then car(errset(cnV2GetVersionString())) else "")
+      hit = nil
+      when(stringp(raw)
+        foreach(tok parseString(raw " \t\n\r")
+          when(!hit && (index(tok "IC") || index(tok "."))
+            hit = tok
+          )
+        )
+      )
+      if(hit then hit else "IC25.1+")
+    )
   )
 )
 
-procedure(cnV2UiInfoBox(title msg)
+procedure(cnV2UiResolveEffectiveEngine(@optional requested)
+  let((req eff)
+    req = cnV2UiEngineToSym(if(requested then requested else (if boundp('cnV2RenderEngine) then cnV2RenderEngine else 'auto)))
+    if(isCallable('cnV2ResolveEngine) then
+      eff = car(errset(cnV2ResolveEngine(req)))
+      if(eff == 'native then 'native else 'overlay)
+    else
+      'overlay
+    )
+  )
+)
+
+procedure(cnV2UiRuntimeSummary()
+  let((verTag req eff fs fcnt effLabel prevSuffix)
+    verTag = cnV2UiShortVersionTag()
+    req = cnV2UiEngineToStr(if(boundp('cnV2RenderEngine) then cnV2RenderEngine else 'auto))
+    eff = cnV2UiResolveEffectiveEngine(req)
+    fs = cnV2UiFontChoices()
+    fcnt = length(fs)
+    effLabel = if(eff == 'native then "Native TTF" else "Vector Overlay")
+    prevSuffix = if(cnV2PreviewFallback && eff != 'native then " (Fallback Preview)" else "")
+    cond(
+      (req == "auto"
+        if(verTag == "Pre-IC25.1" then
+          sprintf(nil "Pre-IC25.1 | Vector Overlay%s | Fonts: %d" prevSuffix fcnt)
+        else
+          sprintf(nil "%s | Auto -> %s%s | Fonts: %d" verTag effLabel prevSuffix fcnt)
+        )
+      )
+      (req == "native"
+        if(eff == 'native then
+          sprintf(nil "%s | Native TTF | Fonts: %d" verTag fcnt)
+        else
+          sprintf(nil "%s | Native -> Vector Overlay (Fallback) | Fonts: %d" verTag fcnt)
+        )
+      )
+      (t
+        sprintf(nil "%s | Vector Overlay%s | Fonts: %d" verTag prevSuffix fcnt)
+      )
+    )
+  )
+)
+
+procedure(cnV2UiInfoBox(title msg @optional (boxName 'cnV2InfoDBox))
   let((safeMsg)
     safeMsg = if(stringp(msg) then cnV2Utf8ToAsciiEscapes(msg) else "")
     if(cnV2UiAvailable() && isCallable('hiDisplayAppDBox) then
       hiDisplayAppDBox(
-        ?name 'cnV2InfoDBox
+        ?name boxName
         ?dboxBanner title
         ?dboxText safeMsg
-        ?dialogType hicInformationDialog
+        ?dialogType if(boundp('hicInformationDialog) then hicInformationDialog else 3)
         ?dialogStyle 'modeless
         ?buttonLayout 'Close
       )
@@ -153,10 +264,12 @@ procedure(cnV2UiUtf8ToHex(str)
 )
 
 procedure(cnV2UiBuildInitJson(action props)
-  let((text font style color height justify orient ls fb fonts status)
+  let((text engine font style color height justify orient ls fb fonts status defEng)
     fonts = cnV2UiFontChoices()
+    defEng = cnV2UiEngineToStr(if(boundp('cnV2RenderEngine) then cnV2RenderEngine else 'auto))
     if(props then
       text = if(stringp(props->text) then props->text else "")
+      engine = cnV2UiEngineToStr(or(props->engine props->backend defEng))
       font = if(stringp(props->font) && strlen(props->font) > 0 then props->font else car(fonts))
       unless(member(font fonts)
         fonts = append(fonts list(font))
@@ -170,6 +283,7 @@ procedure(cnV2UiBuildInitJson(action props)
       fb = if(stringp(props->fallback) && strlen(props->fallback) > 0 then props->fallback else cnV2DefaultFallback)
     else
       text = ""
+      engine = defEng
       font = if(cnV2UiLastSpec && stringp(cnV2UiLastSpec->font) && member(cnV2UiLastSpec->font fonts) then cnV2UiLastSpec->font else car(fonts))
       style = if(cnV2UiLastSpec && stringp(cnV2UiLastSpec->style) then cnV2UiLastSpec->style else "stroke")
       color = if(cnV2UiLastSpec && stringp(cnV2UiLastSpec->color) then cnV2UiLastSpec->color else "white")
@@ -183,6 +297,7 @@ procedure(cnV2UiBuildInitJson(action props)
     strcat(
       "{\"action\":" cnV2UiJsonEscapeStr(action)
       ",\"text\":" cnV2UiJsonEscapeStr(text)
+      ",\"engine\":" cnV2UiJsonEscapeStr(engine)
       ",\"fonts\":" cnV2UiJsonStringArray(fonts)
       ",\"font\":" cnV2UiJsonEscapeStr(font)
       ",\"style\":" cnV2UiJsonEscapeStr(style)
@@ -327,6 +442,7 @@ procedure(cnV2GuiApplySpec(spec editTarget)
         ?orient spec->orient
         ?lineSpacing spec->lineSpacing
         ?fallback spec->fallback
+        ?engine spec->engine
         ?allowIpc t)
       if(res then
         printf("[cnfont_v2] Updated CN Note v2 successfully.\n")
@@ -343,7 +459,7 @@ procedure(cnV2GuiApplySpec(spec editTarget)
 )
 
 procedure(cnV2GuiHandleParsedResult(res editTarget)
-  prog((okFlag reg rawTxt txt font style color h just orient ls fb spec ttcIdx)
+  prog((okFlag reg rawTxt txt engine font style color h just orient ls fb spec ttcIdx)
     okFlag = cnV2GuiAlistVal(res 'ok nil)
     unless(okFlag
       return(nil)
@@ -358,6 +474,7 @@ procedure(cnV2GuiHandleParsedResult(res editTarget)
 
     rawTxt = cnV2GuiAlistVal(res 'text "")
     txt = cnV2AsciiEscapesToUtf8(if(stringp(rawTxt) then rawTxt else ""))
+    engine = cnV2UiEngineToStr(cnV2GuiAlistVal(res 'engine (if boundp('cnV2RenderEngine) then cnV2RenderEngine else "auto")))
     font = cnV2GuiAlistVal(res 'font "sarasa-regular")
     unless(stringp(font) && strlen(font) > 0 font = "sarasa-regular")
     style = cnV2CoreNormalizeStyle(cnV2GuiAlistVal(res 'style "stroke"))
@@ -375,6 +492,7 @@ procedure(cnV2GuiHandleParsedResult(res editTarget)
 
     spec = list(nil
       'text txt
+      'engine engine
       'font font
       'style style
       'color color
@@ -499,10 +617,16 @@ procedure(cnV2UiOnHeightPresetChange()
 )
 
 procedure(cnV2UiReadFormSpec(form)
-  let((rawTxt txt font style color preset h just orient ls fb)
+  let((rawTxt txt engine font style color preset h just orient ls fb)
     rawTxt = form->cnV2TextField->value
     unless(stringp(rawTxt) rawTxt = "")
     txt = cnV2AsciiEscapesToUtf8(rawTxt)
+
+    engine = if(form->cnV2EngineField then
+      cnV2UiEngineChoiceToKey(form->cnV2EngineField->value)
+    else
+      cnV2UiEngineToStr(if(boundp('cnV2RenderEngine) then cnV2RenderEngine else 'auto))
+    )
 
     font = form->cnV2FontField->value
     unless(stringp(font) && strlen(font) > 0 font = "sarasa-regular")
@@ -528,6 +652,7 @@ procedure(cnV2UiReadFormSpec(form)
 
     list(nil
       'text txt
+      'engine engine
       'font font
       'style style
       'color color
@@ -573,9 +698,11 @@ procedure(cnV2UiPlaceDoneProc(win done pts)
             ?orient spec->orient
             ?lineSpacing spec->lineSpacing
             ?fallback spec->fallback
+            ?engine spec->engine
             ?allowIpc t)
           if(lbl then
-            printf("[cnfont_v2] Placed note (%s/%s) at %L.\n" spec->font spec->style pt)
+            printf("[cnfont_v2] Placed note (%s/%s/%s) at %L.\n"
+              cnV2UiEngineToStr(spec->engine) spec->font spec->style pt)
           else
             warn("[cnfont_v2] Failed to create CN Note v2.\n")
           )
@@ -683,7 +810,7 @@ procedure(cnV2UiCancelCB(form)
 ;; ----------------------------------------------------------------------------
 
 procedure(cnV2UiEnsureForm()
-  prog((statusField textLbl textField fontField styleField colorField
+  prog((statusField textLbl textField engineField fontField styleField colorField
         hPresetField customHField justField orientField lsField fbField diagBtn fonts)
     unless(cnV2UiAvailable()
       return(nil)
@@ -707,6 +834,12 @@ procedure(cnV2UiEnsureForm()
         ?enableWordWrap t
         ?hasVerticalScrollbar t
       )
+      engineField = hiCreateCyclicField(
+        ?name 'cnV2EngineField
+        ?prompt "Render Engine"
+        ?choices list("Auto (Native / Overlay)" "Native (IC25.1+ TrueType)" "Overlay (Pre-IC25.1 Vector)")
+        ?value cnV2UiKeyToEngineChoice(if(boundp('cnV2RenderEngine) then cnV2RenderEngine else 'auto))
+      )
       fontField = hiCreateCyclicField(
         ?name 'cnV2FontField
         ?prompt "External Font"
@@ -716,8 +849,8 @@ procedure(cnV2UiEnsureForm()
       styleField = hiCreateCyclicField(
         ?name 'cnV2StyleField
         ?prompt "Render Style"
-        ?choices list("stroke (Stick Vector)" "solid (Bold Fill)")
-        ?value "stroke (Stick Vector)"
+        ?choices list("stroke (Stick Vector / Native Regular)" "solid (Bold Fill / Native Bold)")
+        ?value "stroke (Stick Vector / Native Regular)"
       )
       colorField = hiCreateCyclicField(
         ?name 'cnV2ColorField
@@ -775,21 +908,22 @@ procedure(cnV2UiEnsureForm()
         ?callback list("cnV2UiFormCB(hiGetCurrentForm())" "cnV2UiCancelCB(hiGetCurrentForm())")
         ?buttonLayout 'OKCancel
         ?dontBlock t
-        ?initialSize list(524 476)
+        ?initialSize list(524 512)
         ?fields list(
           list(statusField  10:10  504:28 135)
           list(textLbl      10:46  504:20)
           list(textField    10:68  504:102)
-          list(fontField    10:178 286:28 135)
-          list(colorField   306:178 208:28 96)
-          list(styleField   10:214 504:28 135)
-          list(hPresetField 10:250 286:28 135)
-          list(customHField 306:250 208:28 96)
-          list(justField    10:286 286:28 135)
-          list(orientField  306:286 208:28 96)
-          list(lsField      10:322 286:28 135)
-          list(diagBtn      306:322 208:28)
-          list(fbField      10:358 504:28 135)
+          list(engineField  10:178 504:28 135)
+          list(fontField    10:214 286:28 135)
+          list(colorField   306:214 208:28 96)
+          list(styleField   10:250 504:28 135)
+          list(hPresetField 10:286 286:28 135)
+          list(customHField 306:286 208:28 96)
+          list(justField    10:322 286:28 135)
+          list(orientField  306:322 208:28 96)
+          list(lsField      10:358 286:28 135)
+          list(diagBtn      306:358 208:28)
+          list(fbField      10:394 504:28 135)
         )
       )
     )
@@ -820,6 +954,9 @@ procedure(cnV2OpenNativeForm(@optional editLbl)
       cnV2UiEditLbl = editLbl
       hiSetFormName(f "Edit CN Note v2 (Native Form)")
       f->cnV2TextField->value = cnV2Utf8ToAsciiEscapes(props->text)
+      when(f->cnV2EngineField
+        f->cnV2EngineField->value = cnV2UiKeyToEngineChoice(or(props->engine props->backend (if boundp('cnV2RenderEngine) then cnV2RenderEngine else 'auto)))
+      )
       curFont = props->font
       unless(member(curFont fonts)
         fonts = append(fonts list(curFont))
@@ -840,6 +977,9 @@ procedure(cnV2OpenNativeForm(@optional editLbl)
       hiSetFormName(f "Place CN Note v2 (Native Form)")
       when(stringp(f->cnV2TextField->value)
         f->cnV2TextField->value = cnV2Utf8ToAsciiEscapes(f->cnV2TextField->value)
+      )
+      when(f->cnV2EngineField
+        f->cnV2EngineField->value = cnV2UiKeyToEngineChoice(if(boundp('cnV2RenderEngine) then cnV2RenderEngine else 'auto))
       )
       unless(member(f->cnV2FontField->value fonts)
         f->cnV2FontField->value = car(fonts)
@@ -1479,31 +1619,91 @@ procedure(cnV2ToggleQHook()
 ;; AwesomeVirtuosoSkills Unified Loader Integration & Native Help Text
 ;; ----------------------------------------------------------------------------
 
+procedure(cnV2CycleRenderEngine()
+  let((cur nxt eff lbl)
+    cur = cnV2UiEngineToSym(if(boundp('cnV2RenderEngine) then cnV2RenderEngine else 'auto))
+    nxt = cond(
+      (cur == 'auto    'native)
+      (cur == 'native  'overlay)
+      (t               'auto)
+    )
+    cnV2RenderEngine = nxt
+    when(nxt == 'native && isCallable('cnV2NativeAutoInit) &&
+         (!isCallable('cnV2NativeIsReady) || !car(errset(cnV2NativeIsReady())))
+      car(errset(cnV2NativeAutoInit()))
+    )
+    eff = cnV2UiResolveEffectiveEngine(nxt)
+    lbl = sprintf(nil "Cycle Render Engine [%s]" cnV2UiEngineLabel(nxt))
+    when(isCallable('avsSetMenuItemText)
+      errset(avsSetMenuItemText('cnV2AvsEngine lbl))
+    )
+    printf("[cnfont_v2] Render engine set to %s (effective: %s).\n"
+      cnV2UiEngineLabel(nxt)
+      if(eff == 'native then "IC25.1+ Native TrueType" else "Pre-IC25.1 External TTF Vector Overlay"))
+    nxt
+  )
+)
+
+procedure(cnV2ShowNativeSetupGuide()
+  let((guide)
+    guide = if(isCallable('cnV2NativeInstallGuide) then
+      car(errset(cnV2NativeInstallGuide()))
+    else
+      nil
+    )
+    unless(stringp(guide) && strlen(guide) > 0
+      guide = buildString(list(
+        "CN Note - IC25.1+ Native TrueType Setup Guide"
+        ""
+        "On Virtuoso IC25.1+, CN Note automatically detects Native TrueType"
+        "support (graphic fontsOverrideEnable / fontsOverrideMapping) and"
+        "applies a temporary variable-font filter when the session is clean."
+        ""
+        "If Virtuoso started with a variable CJK font active, CN Note safely"
+        "falls back to Pre-IC25.1 External TTF Vector Overlay mode."
+        "Install a static CJK font (such as Sarasa UI SC Regular / Bold) and"
+        "restart Virtuoso with FONTCONFIG_FILE pointing to a reject-VF config"
+        "to enable zero-overlay IC25.1+ Native TrueType labels automatically."
+      ) "\n")
+    )
+    cnV2UiInfoBox("CN Note - Native TTF Setup Guide (IC25.1+)" guide 'cnV2NativeGuideBox)
+  )
+)
+
 procedure(cnV2HelpText()
   buildString(list(
-    "CN Note v2 - External TTF Chinese Annotations (Pre-IC25.1 Pure-SKILL)"
+    "CN Note - Unified Dual-Engine Chinese Schematic Annotations"
+    ""
+    "Auto Dual-Engine Rendering:"
+    "  - Auto (default) : Uses IC25.1+ Native TrueType labels automatically"
+    "                     when ready, and falls back to Pre-IC25.1 External"
+    "                     TTF Vector Overlays on IC6.1 / IC23.1 or when"
+    "                     native Fontconfig is unavailable."
+    "  - Switch anytime : Use Settings -> Cycle Render Engine or pick per-note"
+    "                     Engine (auto / native / overlay) in the UTF-8 editor."
     ""
     "Daily Native Cadence Workflow:"
     "  Place  : Press Shift+N, N, or Shift+L, then click 'CN Note v2 (Chinese)...'"
     "           inside the native Virtuoso Note form (or run cnV2PlaceInteractive())."
-    "  Edit   : Click or box-select a note's bounding box, then press 'q'."
+    "  Edit   : Click or box-select a note (tight bbox), then press 'q'."
     "  Move   : Press 'm' (stretch/move) or 'Shift+M' (move) on the selected note."
     "  Copy   : Press 'c' on the selected note (overlays sync automatically)."
     "  Delete : Press 'Del' or 'BackSpace' (0 orphans; 'u' undoes cleanly)."
     ""
     "Portability and Compatibility:"
-    "  - Works on IC6.1 / IC23.1 / IC25.1+ with ZERO IC25.1-only APIs."
-    "  - Without this SKILL loaded, schematics show clean ASCII fallback notices"
+    "  - Works on IC6.1 / IC23.1 / IC25.1+ (all IC25.1 APIs version-guarded)."
+    "  - Overlay notes keep a clean ASCII fallback notice when SKILL is absent"
     "    and pass Check-and-Save (schCheck -> 0 errors, 0 warnings)."
-    "  - Use 'Toggle Fallback Preview' to inspect the stock no-SKILL view."
     "  - Plug in any TTF/OTF/TTC font via cnV2RegisterFont(key path)."
   ) "\n")
 )
 
 procedure(cnV2BuildLoaderItems()
-  let((prevLbl btnLbl qLbl)
+  let((prevLbl engLbl btnLbl qLbl)
     prevLbl = sprintf(nil "Toggle Fallback Preview (No-SKILL View) [%s]"
                 if(cnV2PreviewFallback then "ON" else "OFF"))
+    engLbl  = sprintf(nil "Cycle Render Engine [%s]"
+                cnV2UiEngineLabel(if(boundp('cnV2RenderEngine) then cnV2RenderEngine else 'auto)))
     btnLbl  = sprintf(nil "Toggle Native N / Shift+N Button [%s]"
                 if(cnV2NoteButtonEnabled then "ON" else "OFF"))
     qLbl    = sprintf(nil "Toggle 'q' Edit Interception [%s]"
@@ -1514,10 +1714,12 @@ procedure(cnV2BuildLoaderItems()
       'sep
       list('submenu 'cnV2SettingsSub "Settings"
         list(
+          list('cnV2AvsEngine    engLbl "cnV2CycleRenderEngine()")
           list('cnV2AvsToggleBtn btnLbl "cnV2ToggleNoteButton()")
           list('cnV2AvsToggleQ   qLbl   "cnV2ToggleQHook()")
           list('cnV2AvsNativeFrm "Native Virtuoso Form (Fallback)..." "cnV2OpenNativeForm(nil)")
           list('cnV2AvsStatus    "Status / External Fonts..." "cnV2ShowStatus()")
+          list('cnV2AvsGuide     "Native TTF Setup Guide (IC25.1+)..." "cnV2ShowNativeSetupGuide()")
           'sep
           list('cnV2AvsDisable   "Disable This Skill" "avsDefer(\"avsDisableSkill('cn_note)\")")
         )
@@ -1531,8 +1733,8 @@ procedure(cnV2RegisterWithLoader()
     avsRegisterSkill(list(nil
       'id          'cn_note
       'label       "CN Note"
-      'version     "2.1"
-      'description "Pre-IC25.1 pure-SKILL external TTF Chinese annotation plugin"
+      'version     "2.2"
+      'description "Unified IC25.1+ Native TrueType / Pre-IC25.1 External TTF Chinese notes"
       'itemsFn     'cnV2BuildLoaderItems
       'enableFn    'cnV2EnablePlugin
       'disableFn   'cnV2Uninstall
