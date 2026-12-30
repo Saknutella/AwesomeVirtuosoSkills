@@ -691,13 +691,29 @@ procedure(cnV2IsV2LabelSafe(obj)
 
 ;; Compute tight DBU-snapped padded bounding box ((minX minY) (maxX maxY)) for a note
 ;; using exact cnV2LayoutNote geometry + padding max(0.20*height, 2.0/dbu).
-procedure(cnV2MeasureNativeLabelBBox(target props)
+procedure(cnV2ResolveNativeSlot(fontKey style)
+  if(isCallable('cnV2NativeFontSlotForKey) then
+    car(errset(cnV2NativeFontSlotForKey(fontKey style)))
+  else
+    if(cnV2NormalizeStyle(style) == "solid" then "roman" else "stick")
+  )
+)
+
+procedure(cnV2MeasureNativeLabelBBox(target props @optional (oaSlot nil))
   prog((cv oldTxt oldFont oldH oldOver oldXy oldJust oldOrient oaFont bb p0 p1 w h)
     unless(target && dtpr(props) && stringp(props->text) && strlen(props->text) > 0
       return(nil)
     )
     cv = car(errset(target~>cellView))
     when(cv && car(errset(cv~>mode)) == "r"
+      return(nil)
+    )
+    oaFont = if(stringp(oaSlot) && strlen(oaSlot) > 0 then
+               oaSlot
+             else
+               cnV2ResolveNativeSlot(props->font props->style)
+             )
+    unless(stringp(oaFont) && strlen(oaFont) > 0
       return(nil)
     )
     oldTxt = car(errset(target~>theLabel))
@@ -707,7 +723,6 @@ procedure(cnV2MeasureNativeLabelBBox(target props)
     oldXy = car(errset(target~>xy))
     oldJust = car(errset(target~>justify))
     oldOrient = car(errset(target~>orient))
-    oaFont = if(cnV2NormalizeStyle(props->style) == "solid" then "roman" else "stick")
     when(dtpr(props->xy) errset(target~>xy = props->xy))
     when(stringp(props->justify) errset(target~>justify = cnV2NormalizeJustify(props->justify)))
     when(stringp(props->orient) errset(target~>orient = cnV2NormalizeOrient(props->orient)))
@@ -740,7 +755,7 @@ procedure(cnV2MeasureNativeLabelBBox(target props)
 )
 
 procedure(cnV2ComputeNoteBBox(cv lbl @optional (allowIpc t))
-  prog((target props dbu height fontKey style cps layout wb p0 p1 pad x0 y0 x1 y1 ox oy eff)
+  prog((target props dbu height fontKey style cps layout wb p0 p1 pad x0 y0 x1 y1 ox oy eff oaSlot)
     target = if(isCallable('cnV2ResolveNoteLabel) then cnV2ResolveNoteLabel(lbl) else lbl)
     unless(target
       return(nil)
@@ -757,9 +772,13 @@ procedure(cnV2ComputeNoteBBox(cv lbl @optional (allowIpc t))
 
     eff = if(isCallable('cnV2ResolveEngine) then cnV2ResolveEngine(cnV2RenderEngine) else 'overlay)
     wb = nil
-    ; On IC25.1+ Native TrueType mode, measure exact FreeType bbox directly in 0.05ms (zero Python IPC!)
+    ; On IC25.1+ Native TrueType mode, measure exact per-font FreeType bbox directly in ~0.05ms
+    ; when the note's font resolves to a mapped OA slot (else fall back to vector bbox for hybrid fonts!).
     when(eff == 'native
-      wb = cnV2MeasureNativeLabelBBox(target props)
+      oaSlot = cnV2ResolveNativeSlot(props->font props->style)
+      when(stringp(oaSlot)
+        wb = cnV2MeasureNativeLabelBBox(target props oaSlot)
+      )
     )
     unless(dtpr(wb)
       when(null(cnV2ListFonts())
@@ -898,11 +917,11 @@ procedure(cnV2EmitPrimitives(hs style isSolidPkt dbu prims)
 ;   - Pre-IC25.1 Vector Overlay: geAddHilightPath (stroke) / geAddHilightPolygon (solid)
 ; Works identically on both editable ("a") and read-only ("r") schematics with ZERO DB mutation!
 procedure(cnV2RenderCellView(cv @optional (allowIpc t))
-  prog((dbu effEngine notes s props fontKey style color cps
+  prog((dbu effEngine notes overlayNotes s props fontKey style color cps
         batchTable bkey entry batchMeta
         hsByKey hsList bboxes rendered
         resLpp lpp isSolidPkt hsKey hs layout wb prims
-        oaFont normJust normOrient hVal boxRect isLegacyNative)
+        oaSlot normJust normOrient hVal boxRect isLegacyNative)
     unless(cv && isCallable('dbobjectp) && dbobjectp(cv)
       return(0)
     )
@@ -950,35 +969,117 @@ procedure(cnV2RenderCellView(cv @optional (allowIpc t))
     hsList = nil
     bboxes = nil
     rendered = 0
+    overlayNotes = nil
 
     ;; ------------------------------------------------------------------------
     ;; PATH A: IC25.1+ Native Anti-Aliased TrueType via geAddHilightLabel
-    ;;         (zero Python IPC, zero DB mutation, colored per-note, RO-safe!)
+    ;;         (multi-slot per-font OA mapping, zero DB mutation, RO-safe;
+    ;;          any unmapped custom .ttf seamlessly queues for per-note hybrid
+    ;;          Vector Overlay below!)
     ;; ------------------------------------------------------------------------
-    when(effEngine == 'native && isCallable('geAddHilightLabel)
+    if(effEngine == 'native && isCallable('geAddHilightLabel) then
       foreach(entry notes
         s = car(entry)
         props = cadr(entry)
         boxRect = when(isCallable('cnV2ResolveNoteBoxRect) cnV2ResolveNoteBoxRect(s))
         isLegacyNative = and(null(boxRect) props->backend == "native" car(errset(s~>lpp)) == list("text" "drawing"))
         if(isLegacyNative then
-          ; Older standalone OA native label on text/drawing already renders natively — no duplicate!
+          ; Older standalone OA native label on text/drawing already renders natively.
           wb = car(errset(s~>bBox))
           when(dtpr(wb)
             bboxes = cons(list(s wb) bboxes)
           )
         else
-          when(stringp(props->text) && strlen(props->text) > 0 && dtpr(props->xy)
-            style = cnV2NormalizeStyle(props->style)
-            color = cnV2NormalizeColor(props->color)
-            oaFont = if(style == "solid" then "roman" else "stick")
-            normJust = cnV2NormalizeJustify(props->justify)
-            normOrient = cnV2NormalizeOrient(props->orient)
-            hVal = if(numberp(props->height) && props->height > 0 then float(props->height) else 0.1)
+          oaSlot = cnV2ResolveNativeSlot(props->font props->style)
+          if(stringp(oaSlot) && strlen(oaSlot) > 0 then
+            when(stringp(props->text) && strlen(props->text) > 0 && dtpr(props->xy)
+              color = cnV2NormalizeColor(props->color)
+              normJust = cnV2NormalizeJustify(props->justify)
+              normOrient = cnV2NormalizeOrient(props->orient)
+              hVal = if(numberp(props->height) && props->height > 0 then float(props->height) else 0.1)
 
-            ; Always use outline/stroke color LPP for crisp text labels (white=hilite/drawing, yellow=device/annotate, etc.)
-            resLpp = cnV2ResolveColorLpp(cv "stroke" color)
+              ; Use outline/hilite color LPP for crisp text labels (white=hilite/drawing, yellow=device/annotate, etc.)
+              resLpp = cnV2ResolveColorLpp(cv "stroke" color)
+              lpp = car(resLpp)
+              hsKey = sprintf(nil "%s:%s" car(lpp) cadr(lpp))
+              hs = hsByKey[hsKey]
+              unless(hs
+                hs = car(errset(geCreateHilightSet(cv lpp nil)))
+                when(hs
+                  hs~>enable = t
+                  hsByKey[hsKey] = hs
+                  hsList = cons(hs hsList)
+                )
+              )
+              when(hs
+                ; Exact 9-arg signature: 8th g_draftingP=nil (all orientations), 9th g_overBar=nil (literal '_')
+                errset(geAddHilightLabel(hs props->xy props->text normJust normOrient oaSlot hVal nil nil))
+                wb = if(boxRect then car(errset(boxRect~>bBox)) else car(errset(s~>bBox)))
+                when(dtpr(wb)
+                  bboxes = cons(list(s wb) bboxes)
+                )
+                rendered = rendered + 1
+              )
+            )
+          else
+            ; Unmapped custom .ttf -> seamless per-note Vector Overlay hybrid fallback!
+            overlayNotes = cons(entry overlayNotes)
+          )
+        )
+      )
+      overlayNotes = reverse(overlayNotes)
+    else
+      overlayNotes = notes
+    )
+
+    ;; ------------------------------------------------------------------------
+    ;; PATH B: Pre-IC25.1 External TTF Vector Overlay (or per-note hybrid fallback)
+    ;; ------------------------------------------------------------------------
+    when(dtpr(overlayNotes)
+      when(null(cnV2ListFonts())
+        cnV2InitDefaultFonts()
+      )
+      dbu = car(errset(cv~>DBUPerUU))
+      unless(numberp(dbu) && dbu > 0 dbu = 160.0)
+
+      ; Pass A: batch all codepoints across overlayNotes per (fontKey, style)
+      batchTable = makeTable('cnV2BatchCps nil)
+      batchMeta = makeTable('cnV2BatchMeta nil)
+      foreach(entry overlayNotes
+        props = cadr(entry)
+        fontKey = cnV2ResolveRegisteredFont(props->font)
+        style = cnV2NormalizeStyle(props->style)
+        cps = cnV2DecodeUtf8Safe(props->text)
+        bkey = sprintf(nil "%s|%s" fontKey style)
+        batchMeta[bkey] = list(fontKey style)
+        foreach(cp cps
+          unless(cp == 10 || cp == 13 || cp == 32 || cp == 9
+            batchTable[bkey] = cons(cp batchTable[bkey])
+          )
+        )
+      )
+      foreach(bkey batchTable->?
+        when(dtpr(batchTable[bkey]) && dtpr(batchMeta[bkey])
+          cnV2FetchGlyphs(car(batchMeta[bkey]) cadr(batchMeta[bkey]) batchTable[bkey] allowIpc)
+        )
+      )
+
+      ; Pass B: layout & emit hilight primitives per note, reusing hilight sets by color/style LPP
+      foreach(entry overlayNotes
+        s = car(entry)
+        props = cadr(entry)
+        fontKey = cnV2ResolveRegisteredFont(props->font)
+        style = cnV2NormalizeStyle(props->style)
+        color = cnV2NormalizeColor(props->color)
+        cps = cnV2DecodeUtf8Safe(props->text)
+        when(dtpr(cps) && dtpr(props->xy)
+          layout = cnV2LayoutNote(fontKey style cps props->xy props->height props->justify props->orient props->lineSpacing dbu)
+          when(dtpr(layout)
+            wb = car(layout)
+            prims = cadr(layout)
+            resLpp = cnV2ResolveColorLpp(cv style color)
             lpp = car(resLpp)
+            isSolidPkt = cadr(resLpp)
             hsKey = sprintf(nil "%s:%s" car(lpp) cadr(lpp))
             hs = hsByKey[hsKey]
             unless(hs
@@ -990,9 +1091,7 @@ procedure(cnV2RenderCellView(cv @optional (allowIpc t))
               )
             )
             when(hs
-              ; Exact 9-arg signature: 8th g_draftingP=nil (all orientations), 9th g_overBar=nil (literal '_')
-              errset(geAddHilightLabel(hs props->xy props->text normJust normOrient oaFont hVal nil nil))
-              wb = if(boxRect then car(errset(boxRect~>bBox)) else car(errset(s~>bBox)))
+              cnV2EmitPrimitives(hs style isSolidPkt dbu prims)
               when(dtpr(wb)
                 bboxes = cons(list(s wb) bboxes)
               )
@@ -1001,83 +1100,157 @@ procedure(cnV2RenderCellView(cv @optional (allowIpc t))
           )
         )
       )
-      cnV2HilightSets[cv] = reverse(hsList)
-      cnV2BBoxTable[cv] = reverse(bboxes)
-      return(rendered)
-    )
-
-    ;; ------------------------------------------------------------------------
-    ;; PATH B: Pre-IC25.1 External TTF Vector Overlay (geAddHilightPath/Polygon)
-    ;; ------------------------------------------------------------------------
-    when(null(cnV2ListFonts())
-      cnV2InitDefaultFonts()
-    )
-    dbu = car(errset(cv~>DBUPerUU))
-    unless(numberp(dbu) && dbu > 0 dbu = 160.0)
-
-    ; Pass A: batch all codepoints across all notes per (fontKey, style) so IPC runs at most once per font/style!
-    batchTable = makeTable('cnV2BatchCps nil)
-    batchMeta = makeTable('cnV2BatchMeta nil)
-    foreach(entry notes
-      props = cadr(entry)
-      fontKey = cnV2ResolveRegisteredFont(props->font)
-      style = cnV2NormalizeStyle(props->style)
-      cps = cnV2DecodeUtf8Safe(props->text)
-      when(dtpr(cps)
-        bkey = cnV2CacheKey(fontKey style)
-        batchMeta[bkey] = list(fontKey style)
-        batchTable[bkey] = append(cps batchTable[bkey])
-      )
-    )
-    foreach(bkey batchTable->?
-      entry = batchMeta[bkey]
-      when(dtpr(entry)
-        cnV2FetchGlyphs(car(entry) cadr(entry) batchTable[bkey] allowIpc)
-      )
-    )
-
-    ; Pass B: emit hilight primitives grouped by resolved LPP per cv.
-    foreach(entry notes
-      s = car(entry)
-      props = cadr(entry)
-      fontKey = cnV2ResolveRegisteredFont(props->font)
-      style = cnV2NormalizeStyle(props->style)
-      color = cnV2NormalizeColor(props->color)
-      cps = cnV2DecodeUtf8Safe(props->text)
-
-      when(dtpr(cps) && dtpr(props->xy)
-        layout = cnV2LayoutNote(
-          fontKey style cps props->xy
-          (if numberp(props->height) && props->height > 0 then props->height else 0.1)
-          props->justify props->orient props->lineSpacing dbu
-        )
-        when(dtpr(layout)
-          wb = car(layout)
-          prims = cadr(layout)
-          resLpp = cnV2ResolveColorLpp(cv style color)
-          lpp = car(resLpp)
-          isSolidPkt = cadr(resLpp)
-          hsKey = sprintf(nil "%s:%s" car(lpp) cadr(lpp))
-          hs = hsByKey[hsKey]
-          unless(hs
-            hs = car(errset(geCreateHilightSet(cv lpp nil)))
-            when(hs
-              hs~>enable = t
-              hsByKey[hsKey] = hs
-              hsList = cons(hs hsList)
-            )
-          )
-          when(hs && dtpr(prims)
-            cnV2EmitPrimitives(hs style isSolidPkt dbu prims)
-            bboxes = cons(list(s wb) bboxes)
-            rendered = rendered + 1
-          )
-        )
-      )
     )
 
     cnV2HilightSets[cv] = reverse(hsList)
     cnV2BBoxTable[cv] = reverse(bboxes)
     return(rendered)
+  )
+)
+
+;; ----------------------------------------------------------------------------
+;; 6. Live Yellow Placement Ghost Preview Helpers (Zero DB Mutation, O(1) Tick)
+;; ----------------------------------------------------------------------------
+
+; Precompute placement preview data ONCE before enterPoint starts so every
+; 100ms cursor-move tick is pure O(1) translation with zero IPC and zero DB edits.
+procedure(cnV2PrepareGhostData(cv spec)
+  prog((txt fontKey style hVal normJust normOrient ls dbu eff oaSlot
+        cps layout prims mode)
+    unless(dtpr(spec)
+      return(nil)
+    )
+    txt = if(stringp(spec->text) then spec->text else "")
+    unless(strlen(txt) > 0
+      return(nil)
+    )
+    fontKey = if(stringp(spec->font) && strlen(spec->font) > 0 then spec->font else "sarasa-regular")
+    style = cnV2NormalizeStyle(spec->style)
+    hVal = if(numberp(spec->height) && spec->height > 0 then float(spec->height) else 0.1)
+    normJust = cnV2NormalizeJustify(spec->justify)
+    normOrient = cnV2NormalizeOrient(spec->orient)
+    ls = if(numberp(spec->lineSpacing) && spec->lineSpacing > 0 then float(spec->lineSpacing) else 1.25)
+
+    dbu = when(cv car(errset(cv~>DBUPerUU)))
+    unless(numberp(dbu) && dbu > 0 dbu = 160.0)
+    dbu = float(dbu)
+
+    eff = if(isCallable('cnV2ResolveEngine) then cnV2ResolveEngine(cnV2RenderEngine) else 'overlay)
+    oaSlot = when(eff == 'native && isCallable('geAddHilightLabel)
+               cnV2ResolveNativeSlot(fontKey style)
+             )
+
+    if(stringp(oaSlot) && strlen(oaSlot) > 0 then
+      mode = 'native
+      prims = nil
+    else
+      mode = 'overlay
+      when(null(cnV2ListFonts())
+        cnV2InitDefaultFonts()
+      )
+      fontKey = cnV2ResolveRegisteredFont(fontKey)
+      cps = cnV2DecodeUtf8Safe(txt)
+      prims = nil
+      when(dtpr(cps)
+        cnV2FetchGlyphs(fontKey style cps t)
+        layout = cnV2LayoutNote(fontKey style cps list(0.0 0.0) hVal normJust normOrient ls dbu)
+        when(dtpr(layout)
+          prims = cadr(layout)
+        )
+      )
+    )
+
+    return(list(nil
+      'mode mode
+      'text txt
+      'font fontKey
+      'style style
+      'height hVal
+      'justify normJust
+      'orient normOrient
+      'oaSlot oaSlot
+      'dbu dbu
+      'prims prims
+      'lastObjs nil
+    ))
+  )
+)
+
+; Draw ONLY crisp yellow Chinese text preview at pt on hs (NO rectangle border!).
+; Deletes any previously drawn ghost objects first; returns list of newly created hilight objects.
+procedure(cnV2RenderGhostAt(hs cv ghostData pt @optional (prevObjs nil))
+  prog((toDel o dbu px py newObjs obj bx x0 y0 x1 y1 pl spts p)
+    unless(hs && dtpr(ghostData) && dtpr(pt) && numberp(car(pt)) && numberp(cadr(pt))
+      return(nil)
+    )
+    when(isCallable('geIsValidHilightSet) && !car(errset(geIsValidHilightSet(hs)))
+      return(nil)
+    )
+
+    ; Clean previous ghost objects from hs (accepts explicit prevObjs or internally tracked lastObjs)
+    toDel = if(dtpr(prevObjs) then prevObjs else ghostData->lastObjs)
+    when(dtpr(toDel) && isCallable('geDeleteHilightObject)
+      foreach(o toDel
+        when(o
+          errset(geDeleteHilightObject(o))
+        )
+      )
+    )
+    putprop(ghostData nil 'lastObjs)
+
+    dbu = if(numberp(ghostData->dbu) && ghostData->dbu > 0 then float(ghostData->dbu) else 160.0)
+    px = round(float(car(pt)) * dbu) / dbu
+    py = round(float(cadr(pt)) * dbu) / dbu
+    newObjs = nil
+
+    if(ghostData->mode == 'native && isCallable('geAddHilightLabel) && stringp(ghostData->oaSlot) then
+      obj = car(errset(geAddHilightLabel(
+        hs
+        list(px py)
+        ghostData->text
+        ghostData->justify
+        ghostData->orient
+        ghostData->oaSlot
+        ghostData->height
+        nil
+        nil
+      )))
+      when(obj
+        newObjs = cons(obj newObjs)
+      )
+    else
+      if(ghostData->style == "solid" then
+        foreach(bx ghostData->prims
+          x0 = px + nth(0 bx)
+          y0 = py + nth(1 bx)
+          x1 = px + nth(2 bx)
+          y1 = py + nth(3 bx)
+          obj = car(errset(geAddHilightPolygon(hs list(
+            list(x0 y0) list(x1 y0) list(x1 y1) list(x0 y1)
+          ))))
+          when(obj
+            newObjs = cons(obj newObjs)
+          )
+        )
+      else
+        foreach(pl ghostData->prims
+          spts = nil
+          foreach(p pl
+            spts = cons(list(px + car(p) py + cadr(p)) spts)
+          )
+          spts = reverse(spts)
+          when(length(spts) >= 2
+            obj = car(errset(geAddHilightPath(hs spts 0)))
+            when(obj
+              newObjs = cons(obj newObjs)
+            )
+          )
+        )
+      )
+    )
+
+    newObjs = reverse(newObjs)
+    putprop(ghostData newObjs 'lastObjs)
+    return(newObjs)
   )
 )

@@ -45,6 +45,27 @@ unless(boundp('cnV2SavedWinMaxLabelSize) && tablep(cnV2SavedWinMaxLabelSize)
 unless(boundp('cnV2NativePoisonedFonts)   cnV2NativePoisonedFonts = nil)
 unless(boundp('cnV2NativeStartupChecked)  cnV2NativeStartupChecked = nil)
 unless(boundp('cnV2NativeStartupPoisoned) cnV2NativeStartupPoisoned = nil)
+unless(boundp('cnV2NativeAllSlots)
+  cnV2NativeAllSlots = list("stick" "roman" "gothic" "fixed" "euroStyle" "milSpec" "script" "swedish")
+)
+unless(boundp('cnV2NativeSlotMap) && tablep(cnV2NativeSlotMap)
+  cnV2NativeSlotMap = makeTable('cnV2NativeSlotMap nil)
+)
+unless(boundp('cnV2NativeSlotToKey) && tablep(cnV2NativeSlotToKey)
+  cnV2NativeSlotToKey = makeTable('cnV2NativeSlotToKey nil)
+)
+unless(boundp('cnV2NativeSlotToPs) && tablep(cnV2NativeSlotToPs)
+  cnV2NativeSlotToPs = makeTable('cnV2NativeSlotToPs nil)
+)
+unless(boundp('cnV2NativePathToPs) && tablep(cnV2NativePathToPs)
+  cnV2NativePathToPs = makeTable('cnV2NativePathToPs nil)
+)
+unless(boundp('cnV2NativeUnpackedMap) && tablep(cnV2NativeUnpackedMap)
+  cnV2NativeUnpackedMap = makeTable('cnV2NativeUnpackedMap nil)
+)
+unless(boundp('cnV2NativeFontsDir)
+  cnV2NativeFontsDir = nil
+)
 
 ; Built-in Virtuoso font names (IDs 1..24) that never invoke Fontconfig
 ; and do NOT provide CJK glyphs.
@@ -298,14 +319,262 @@ procedure(cnV2NativeRedrawOpenWindows()
 )
 
 ;; ----------------------------------------------------------------------------
-;; 4. Auto-Generated fonts_no_vf.conf & Dynamic Single-Face CJK Discovery
+;; 4. Auto-Generated fonts_no_vf.conf, TTC Unpacker & Multi-Slot CJK Discovery
 ;; ----------------------------------------------------------------------------
 
-; Write the 3-line variable-font rejection XML inside cnV2GetToolsDir()
-; (falling back to /tmp/cn_note_<user>_fc/ if tools dir is read-only).
+procedure(cnV2NativeTrimStr(str)
+  let((res)
+    res = if(stringp(str) then str else "")
+    while(strlen(res) > 0 && member(substring(res 1 1) list(" " "\t" "\r" "\n"))
+      res = substring(res 2 strlen(res) - 1)
+    )
+    while(strlen(res) > 0 && member(substring(res strlen(res) 1) list(" " "\t" "\r" "\n"))
+      res = substring(res 1 strlen(res) - 1)
+    )
+    res
+  )
+)
+
+procedure(cnV2NativeCanonPath(path)
+  let((c)
+    if(stringp(path) && strlen(path) > 0 then
+      c = if(isCallable('simplifyFilename) then car(errset(simplifyFilename(path))) else path)
+      if(stringp(c) && strlen(c) > 0 then c else path)
+    else
+      ""
+    )
+  )
+)
+
+procedure(cnV2NativeSanitizeStem(str)
+  let((out i n ch code)
+    out = nil
+    n = if(stringp(str) then strlen(str) else 0)
+    for(i 1 n
+      ch = substring(str i 1)
+      code = charToInt(stringToSymbol(ch))
+      if((code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code == 95 then
+        out = cons(ch out)
+      else
+        out = cons("_" out)
+      )
+    )
+    if(dtpr(out) then buildString(reverse(out) "") else "font")
+  )
+)
+
+procedure(cnV2NativeShellQuote(str)
+  let((out i n ch)
+    if(!stringp(str) then
+      "''"
+    else
+      if(!index(str "'") then
+        strcat("'" str "'")
+      else
+        out = list("'")
+        n = strlen(str)
+        for(i 1 n
+          ch = substring(str i 1)
+          if(ch == "'" then
+            out = cons("'\"'\"'" out)
+          else
+            out = cons(ch out)
+          )
+        )
+        out = cons("'" out)
+        buildString(reverse(out) "")
+      )
+    )
+  )
+)
+
+procedure(cnV2NativeFileHasDirP(path fontsDir)
+  prog((port line needle found)
+    unless(stringp(path) && isFile(path) && stringp(fontsDir) && strlen(fontsDir) > 0
+      return(nil)
+    )
+    needle = sprintf(nil "<dir>%s</dir>" fontsDir)
+    port = car(errset(infile(path)))
+    unless(port return(nil))
+    found = nil
+    while(!found && gets(line port)
+      when(index(line needle)
+        found = t
+      )
+    )
+    close(port)
+    return(found)
+  )
+)
+
+procedure(cnV2NativeRunCmd(cmd)
+  prog((cid chunks chunk done tries)
+    unless(isCallable('ipcBeginProcess) && isCallable('ipcWaitForProcess) &&
+           isCallable('ipcReadProcess) && isCallable('ipcKillProcess)
+      return(nil)
+    )
+    cid = car(errset(ipcBeginProcess(cmd)))
+    unless(cid return(nil))
+    errset(ipcWaitForProcess(cid))
+    chunks = nil
+    done = nil
+    tries = 0
+    while(!done && tries < 20
+      chunk = car(errset(ipcReadProcess(cid 1)))
+      cond(
+        (stringp(chunk) && strlen(chunk) > 0
+          chunks = cons(chunk chunks)
+        )
+        (null(chunk)
+          done = t
+        )
+        (t
+          when(!isCallable('ipcIsAliveProcess) || !car(errset(ipcIsAliveProcess(cid)))
+            done = t
+          )
+        )
+      )
+      tries = tries + 1
+    )
+    errset(ipcKillProcess(cid))
+    return(buildString(reverse(chunks) ""))
+  )
+)
+
+; Pure-Python stdlib struct TTC unpacker (zero fontTools dependency, idempotent skip).
+; Extracts single-face .otf/.ttf from registered .ttc collections (e.g. NotoSansCJK /
+; NotoSerifCJK idx 2) into <fontsDir>/ so Virtuoso's face_index=0 FreeType loader
+; renders Simplified Chinese cleanly.
+procedure(cnV2NativeUnpackRegisteredTtcs(fontsDir)
+  prog((fkeys fk cfg idx stem otfCand ttfCand pending
+        pyCmd pyScript port pyCode argsList item cmd out lines line parts outPath flen)
+    unless(stringp(fontsDir) && strlen(fontsDir) > 0 && isDir(fontsDir)
+      return(nil)
+    )
+    unless(isCallable('cnV2ListFonts) && boundp('cnV2Fonts) && tablep(cnV2Fonts)
+      return(nil)
+    )
+
+    fkeys = car(errset(cnV2ListFonts()))
+    pending = nil
+    foreach(fk fkeys
+      cfg = cnV2Fonts[fk]
+      when(dtpr(cfg) && stringp(cfg->ttfPath) && isFile(cfg->ttfPath) &&
+           index(lowerCase(cfg->ttfPath) ".ttc")
+        idx = if(fixp(cfg->ttcIndex) && cfg->ttcIndex >= 0 then cfg->ttcIndex else 0)
+        stem = sprintf(nil "cn_%s_idx%d" cnV2NativeSanitizeStem(fk) idx)
+        otfCand = sprintf(nil "%s/%s.otf" fontsDir stem)
+        ttfCand = sprintf(nil "%s/%s.ttf" fontsDir stem)
+        cond(
+          (isFile(otfCand) && numberp(flen = car(errset(fileLength(otfCand)))) && flen > 1024
+            cnV2NativeUnpackedMap[fk] = otfCand
+          )
+          (isFile(ttfCand) && numberp(flen = car(errset(fileLength(ttfCand)))) && flen > 1024
+            cnV2NativeUnpackedMap[fk] = ttfCand
+          )
+          (t
+            pending = cons(list(fk cfg->ttfPath idx sprintf(nil "%s/%s" fontsDir stem)) pending)
+          )
+        )
+      )
+    )
+
+    unless(dtpr(pending)
+      return(t)
+    )
+
+    ; Write compact pure-Python stdlib struct TTC extractor into <fontsDir>/unpack_ttc.py
+    ; so ipcBeginProcess executes a clean single-line command (zero newlines in sh cmd!).
+    pyScript = strcat(fontsDir "/unpack_ttc.py")
+    unless(isFile(pyScript) && numberp(flen = car(errset(fileLength(pyScript)))) && flen > 100
+      pyCode = buildString(list(
+        "import struct, sys, os"
+        "a = sys.argv[1:]"
+        "i = 0"
+        "while i + 3 < len(a):"
+        "    fk, src, idx, stem = a[i], a[i+1], int(a[i+2]), a[i+3]"
+        "    i += 4"
+        "    try:"
+        "        with open(src, 'rb') as f:"
+        "            d = f.read()"
+        "        if d[:4] != b'ttcf':"
+        "            continue"
+        "        n = struct.unpack_from('>I', d, 8)[0]"
+        "        if idx < 0 or idx >= n:"
+        "            continue"
+        "        off = struct.unpack_from('>I', d, 12 + 4 * idx)[0]"
+        "        sfnt, nt, sr, es, rs = struct.unpack_from('>4sHHHH', d, off)"
+        "        ext = '.otf' if sfnt == b'OTTO' else '.ttf'"
+        "        dst = stem + ext"
+        "        cur = 12 + 16 * nt"
+        "        hdr = [struct.pack('>4sHHHH', sfnt, nt, sr, es, rs)]"
+        "        body = []"
+        "        for k in range(nt):"
+        "            tag, cs, to, tl = struct.unpack_from('>4sIII', d, off + 12 + 16 * k)"
+        "            hdr.append(struct.pack('>4sIII', tag, cs, cur, tl))"
+        "            pad = (4 - (tl % 4)) % 4"
+        "            body.append(d[to:to + tl] + b'\\x00' * pad)"
+        "            cur += tl + pad"
+        "        tmp = dst + '.tmp'"
+        "        with open(tmp, 'wb') as out:"
+        "            out.write(b''.join(hdr + body))"
+        "        os.replace(tmp, dst)"
+        "        print(fk + '\\t' + dst)"
+        "    except Exception:"
+        "        pass"
+      ) "\n")
+      port = car(errset(outfile(pyScript)))
+      unless(port
+        return(nil)
+      )
+      fprintf(port "%s\n" pyCode)
+      close(port)
+    )
+
+    ; Prefer system /usr/bin/python3 (clean stdlib struct, ~15ms), fallback to cnV2FindPython()
+    pyCmd = cond(
+      (isFile("/usr/bin/python3") "env -u LD_LIBRARY_PATH /usr/bin/python3")
+      (isCallable('cnV2FindPython) && stringp(car(errset(cnV2FindPython())))
+        cnV2NativeShellQuote(car(errset(cnV2FindPython())))
+      )
+      (t "python3")
+    )
+
+    argsList = nil
+    foreach(item reverse(pending)
+      argsList = cons(cnV2NativeShellQuote(nth(0 item)) argsList)
+      argsList = cons(cnV2NativeShellQuote(nth(1 item)) argsList)
+      argsList = cons(sprintf(nil "%d" nth(2 item)) argsList)
+      argsList = cons(cnV2NativeShellQuote(nth(3 item)) argsList)
+    )
+    cmd = sprintf(nil "%s %s %s 2>/dev/null"
+      pyCmd
+      cnV2NativeShellQuote(pyScript)
+      buildString(reverse(argsList) " "))
+
+    out = cnV2NativeRunCmd(cmd)
+    when(stringp(out) && strlen(out) > 0
+      lines = parseString(out "\r\n")
+      foreach(line lines
+        parts = parseString(line "\t")
+        when(length(parts) >= 2
+          fk = cnV2NativeTrimStr(car(parts))
+          outPath = cnV2NativeTrimStr(cadr(parts))
+          when(strlen(fk) > 0 && strlen(outPath) > 0 && isFile(outPath)
+            cnV2NativeUnpackedMap[fk] = outPath
+          )
+        )
+      )
+    )
+    return(t)
+  )
+)
+
+; Write fonts_no_vf.conf (with <dir><fontsDir></dir> + variable=true rejection) inside
+; cnV2GetToolsDir() when under /tmp (bundled mode), else /tmp/cn_note_<user>_fc/.
 ; Never touches ~/.config/fontconfig/ or ~/.cdsenv.
 procedure(cnV2NativeEnsureFcConfig()
-  prog((toolsDir dir userName fcPath port xml tmpRoot)
+  prog((toolsDir dir fontsDir userName fcPath port xml tmpRoot)
     toolsDir = if(isCallable('cnV2GetToolsDir) then cnV2GetToolsDir() else "")
     when(stringp(toolsDir) && strlen(toolsDir) > 0 && !isDir(toolsDir) && isCallable('cnV2EnsureBundledTools)
       car(errset(cnV2EnsureBundledTools()))
@@ -326,8 +595,19 @@ procedure(cnV2NativeEnsureFcConfig()
         errset(createDir(dir))
       )
     )
+
+    fontsDir = strcat(dir "/fonts")
+    unless(isDir(fontsDir)
+      errset(createDir(fontsDir))
+    )
+    when(isDir(fontsDir)
+      cnV2NativeFontsDir = fontsDir
+      cnV2NativeUnpackRegisteredTtcs(fontsDir)
+    )
+
     fcPath = strcat(dir "/fonts_no_vf.conf")
-    when(isFile(fcPath) && cnV2NativeFileRejectsVfP(fcPath)
+    when(isFile(fcPath) && cnV2NativeFileRejectsVfP(fcPath) &&
+         (!isDir(fontsDir) || cnV2NativeFileHasDirP(fcPath fontsDir))
       return(fcPath)
     )
 
@@ -336,6 +616,7 @@ procedure(cnV2NativeEnsureFcConfig()
       "<!DOCTYPE fontconfig SYSTEM \"urn:fontconfig:fonts.dtd\">"
       "<fontconfig>"
       "  <include ignore_missing=\"yes\">/etc/fonts/fonts.conf</include>"
+      (if isDir(fontsDir) then sprintf(nil "  <dir>%s</dir>" fontsDir) else "")
       "  <selectfont>"
       "    <rejectfont>"
       "      <pattern>"
@@ -355,10 +636,30 @@ procedure(cnV2NativeEnsureFcConfig()
       unless(isDir(dir)
         errset(createDir(dir))
       )
-      fcPath = strcat(dir "/fonts_no_vf.conf")
-      when(isFile(fcPath) && cnV2NativeFileRejectsVfP(fcPath)
-        return(fcPath)
+      fontsDir = strcat(dir "/fonts")
+      unless(isDir(fontsDir)
+        errset(createDir(fontsDir))
       )
+      when(isDir(fontsDir)
+        cnV2NativeFontsDir = fontsDir
+        cnV2NativeUnpackRegisteredTtcs(fontsDir)
+      )
+      fcPath = strcat(dir "/fonts_no_vf.conf")
+      xml = buildString(list(
+        "<?xml version=\"1.0\"?>"
+        "<!DOCTYPE fontconfig SYSTEM \"urn:fontconfig:fonts.dtd\">"
+        "<fontconfig>"
+        "  <include ignore_missing=\"yes\">/etc/fonts/fonts.conf</include>"
+        (if isDir(fontsDir) then sprintf(nil "  <dir>%s</dir>" fontsDir) else "")
+        "  <selectfont>"
+        "    <rejectfont>"
+        "      <pattern>"
+        "        <patelt name=\"variable\"><bool>true</bool></patelt>"
+        "      </pattern>"
+        "    </rejectfont>"
+        "  </selectfont>"
+        "</fontconfig>"
+      ) "\n")
       port = car(errset(outfile(fcPath)))
     )
     unless(port
@@ -370,66 +671,31 @@ procedure(cnV2NativeEnsureFcConfig()
   )
 )
 
-procedure(cnV2NativeRunCmd(cmd)
-  prog((cid chunks chunk done tries)
-    unless(isCallable('ipcBeginProcess) && isCallable('ipcWaitForProcess) &&
-           isCallable('ipcReadProcess) && isCallable('ipcKillProcess)
-      return(nil)
-    )
-    cid = car(errset(ipcBeginProcess(cmd)))
-    unless(cid return(nil))
-    errset(ipcWaitForProcess(cid))
-    chunks = nil
-    done = nil
-    tries = 0
-    while(!done && tries < 10
-      chunk = car(errset(ipcReadProcess(cid 1)))
-      cond(
-        (stringp(chunk) && strlen(chunk) > 0
-          chunks = cons(chunk chunks)
-        )
-        (null(chunk)
-          done = t
-        )
-        (t
-          when(!isCallable('ipcIsAliveProcess) || !car(errset(ipcIsAliveProcess(cid)))
-            chunk = car(errset(ipcReadProcess(cid 0)))
-            when(stringp(chunk) && strlen(chunk) > 0
-              chunks = cons(chunk chunks)
-            )
-            done = t
-          )
-        )
+procedure(cnV2NativeClearTable(tbl)
+  when(tablep(tbl)
+    let((k)
+      foreach(k tbl->?
+        remove(k tbl)
       )
-      tries = tries + 1
     )
-    errset(ipcKillProcess(cid))
-    return(buildString(reverse(chunks) ""))
   )
 )
 
-; Dynamically discover best single-face CJK TTF/OTF PostScript names via fc-list
-; (strictly excluding .ttc collections where Virtuoso hardcodes face_index=0 -> JP,
-; and excluding PostScript names containing spaces).
-procedure(cnV2NativeDiscoverMapping(@optional (fcPath nil))
-  prog((cfg cmd out lines line parts fpath ps lowPath lowPs
-        bestReg bestRegScore bestBold bestBoldScore sc mapping)
-    when(boundp('cnV2NativeMappingOverride) && stringp(cnV2NativeMappingOverride) &&
-         strlen(cnV2NativeMappingOverride) > 0
-      return(cnV2NativeMappingOverride)
-    )
-    when(cnV2NativeDiscoveredMap != 'cnV2Unset
-      return(cnV2NativeDiscoveredMap)
-    )
-
-    cfg = if(stringp(fcPath) && isFile(fcPath) then fcPath else cnV2NativeEnsureFcConfig())
+; Scan fc-list under cfg (or active FONTCONFIG_FILE) and populate cnV2NativePathToPs.
+; Returns list(bestReg bestBold) fallback sans-serif PostScript names.
+procedure(cnV2NativeScanFcFonts(@optional (fcPath nil))
+  prog((cfg cmd out lines line parts fpath canonPath ps lowPath lowPs
+        bestReg bestRegScore bestBold bestBoldScore sc)
+    cfg = if(stringp(fcPath) && isFile(fcPath) then fcPath else car(errset(getShellEnvVar("FONTCONFIG_FILE"))))
     cmd = if(stringp(cfg) && isFile(cfg) then
-            sprintf(nil "FONTCONFIG_FILE='%s' fc-list -f '%%{file}\t%%{postscriptname}\n' :lang=zh-cn 2>/dev/null" cfg)
+            sprintf(nil "FONTCONFIG_FILE=%s fc-list -f '%%{file}\\t%%{postscriptname}\\n' :lang=zh-cn 2>/dev/null"
+              cnV2NativeShellQuote(cfg))
           else
-            "fc-list -f '%{file}\t%{postscriptname}\n' :lang=zh-cn 2>/dev/null"
+            "fc-list -f '%{file}\\t%{postscriptname}\\n' :lang=zh-cn 2>/dev/null"
           )
 
     out = cnV2NativeRunCmd(cmd)
+    cnV2NativeClearTable(cnV2NativePathToPs)
     bestReg = nil bestRegScore = -1
     bestBold = nil bestBoldScore = -1
 
@@ -438,76 +704,555 @@ procedure(cnV2NativeDiscoverMapping(@optional (fcPath nil))
       foreach(line lines
         parts = parseString(line "\t")
         when(length(parts) >= 2
-          fpath = car(parts)
-          ; postscriptname field looks like " Sarasa-UI-SC-Regular" (strip leading/trailing spaces)
-          ps = cadr(parts)
-          when(stringp(ps)
-            ; Trim leading/trailing spaces/tabs
-            while(strlen(ps) > 0 && member(substring(ps 1 1) list(" " "\t"))
-              ps = substring(ps 2 strlen(ps) - 1)
-            )
-            while(strlen(ps) > 0 && member(substring(ps strlen(ps) 1) list(" " "\t"))
-              ps = substring(ps 1 strlen(ps) - 1)
-            )
-          )
+          fpath = cnV2NativeTrimStr(car(parts))
+          ps = cnV2NativeTrimStr(cadr(parts))
           lowPath = lowerCase(fpath)
           lowPs = lowerCase(ps)
-          ; Must be single-face .ttf/.otf (NOT .ttc!), non-empty PS name, no spaces,
-          ; not DroidSansFallback (lacks ASCII!), not bitmap-only
-          when(stringp(ps) && strlen(ps) > 0 && !index(ps " ") &&
+          ; Single-face .ttf/.otf only (never .ttc!), non-empty space-free PS name, not DroidSansFallback
+          when(strlen(fpath) > 0 && strlen(ps) > 0 && !index(ps " ") &&
                !index(lowPath ".ttc") &&
                (index(lowPath ".ttf") || index(lowPath ".otf")) &&
-               !index(lowPs "droidsansfallback") &&
-               !index(lowPs "chillbitmap") &&
-               !index(lowPs "fusion-pixel")
-            ; Score Regular candidates
-            unless(index(lowPs "bold") || index(lowPs "italic") || index(lowPs "oblique") || index(lowPs "light") || index(lowPs "heavy")
-              sc = cond(
-                (ps == "Sarasa-UI-SC-Regular" 100)
-                (index(lowPs "sarasa") && index(lowPs "sc") && index(lowPs "regular") 95)
-                (index(lowPs "notosanscjksc") && index(lowPs "regular") 90)
-                (index(lowPs "notosanssc") && index(lowPs "regular") 88)
-                (index(lowPs "sourcehansanssc") && index(lowPs "regular") 85)
-                (index(lowPs "regular") 50)
-                (t 20)
+               !index(lowPs "droidsansfallback")
+            canonPath = cnV2NativeCanonPath(fpath)
+            cnV2NativePathToPs[fpath] = ps
+            cnV2NativePathToPs[canonPath] = ps
+
+            ; Score fallback Regular/Bold sans-serif candidates (exclude pixel fonts from default fallback)
+            when(!index(lowPs "chillbitmap") && !index(lowPs "fusion-pixel")
+              unless(index(lowPs "bold") || index(lowPs "italic") || index(lowPs "oblique") || index(lowPs "light") || index(lowPs "heavy")
+                sc = cond(
+                  (ps == "Sarasa-UI-SC-Regular" 100)
+                  (index(lowPs "sarasa") && index(lowPs "sc") && index(lowPs "regular") 95)
+                  (index(lowPs "notosanscjksc") && index(lowPs "regular") 90)
+                  (index(lowPs "notosanssc") && index(lowPs "regular") 88)
+                  (index(lowPs "sourcehansanssc") && index(lowPs "regular") 85)
+                  (index(lowPs "regular") 50)
+                  (t 20)
+                )
+                when(sc > bestRegScore
+                  bestReg = ps
+                  bestRegScore = sc
+                )
               )
-              when(sc > bestRegScore
-                bestReg = ps
-                bestRegScore = sc
-              )
-            )
-            ; Score Bold candidates
-            when(index(lowPs "bold") && !index(lowPs "italic") && !index(lowPs "oblique")
-              sc = cond(
-                (ps == "Sarasa-UI-SC-Bold" 100)
-                (index(lowPs "sarasa") && index(lowPs "sc") && index(lowPs "bold") && !index(lowPs "semibold") 95)
-                (index(lowPs "sarasa") && index(lowPs "sc") && index(lowPs "semibold") 85)
-                (index(lowPs "notosanscjksc") && index(lowPs "bold") 90)
-                (index(lowPs "notosanssc") && index(lowPs "bold") 88)
-                (index(lowPs "sourcehansanssc") && index(lowPs "bold") 85)
-                (t 40)
-              )
-              when(sc > bestBoldScore
-                bestBold = ps
-                bestBoldScore = sc
+              when(index(lowPs "bold") && !index(lowPs "italic") && !index(lowPs "oblique")
+                sc = cond(
+                  (ps == "Sarasa-UI-SC-Bold" 100)
+                  (index(lowPs "sarasa") && index(lowPs "sc") && index(lowPs "bold") && !index(lowPs "semibold") 95)
+                  (index(lowPs "sarasa") && index(lowPs "sc") && index(lowPs "semibold") 85)
+                  (index(lowPs "notosanscjksc") && index(lowPs "bold") 90)
+                  (index(lowPs "notosanssc") && index(lowPs "bold") 88)
+                  (index(lowPs "sourcehansanssc") && index(lowPs "bold") 85)
+                  (t 40)
+                )
+                when(sc > bestBoldScore
+                  bestBold = ps
+                  bestBoldScore = sc
+                )
               )
             )
           )
         )
       )
     )
+    return(list(bestReg bestBold))
+  )
+)
 
-    when(bestReg
-      unless(bestBold bestBold = bestReg)
-      mapping = sprintf(nil
-        "( stick , %s ) ( roman , %s ) ( gothic , %s ) ( fixed , %s )"
-        bestReg bestBold bestReg bestReg)
-      cnV2NativeDiscoveredMap = mapping
-      return(mapping)
+; Resolve canonical single-face path for a registered fontKey (unpacked .otf/.ttf for .ttc fonts)
+procedure(cnV2NativeEffectiveFontPath(fontKey)
+  let((up cfg p)
+    up = when(stringp(fontKey) cnV2NativeUnpackedMap[fontKey])
+    if(stringp(up) && isFile(up) then
+      up
+    else
+      cfg = when(stringp(fontKey) && boundp('cnV2Fonts) && tablep(cnV2Fonts) cnV2Fonts[fontKey])
+      p = when(dtpr(cfg) cfg->ttfPath)
+      if(stringp(p) && isFile(p) && !index(lowerCase(p) ".ttc") then p else nil)
+    )
+  )
+)
+
+; Query whether a single-face font file is ALREADY indexed in active Fontconfig
+; (required because Virtuoso's initialized FcConfig cannot add new dirs mid-session).
+procedure(cnV2NativeQueryPsInCurrentFc(ttfPath)
+  prog((canon cfg cmd out lines line parts fpath ps lowPath)
+    unless(stringp(ttfPath) && isFile(ttfPath) && !index(lowerCase(ttfPath) ".ttc")
+      return(nil)
+    )
+    canon = cnV2NativeCanonPath(ttfPath)
+    ps = or(cnV2NativePathToPs[ttfPath] cnV2NativePathToPs[canon])
+    when(stringp(ps) && strlen(ps) > 0
+      return(ps)
+    )
+    cfg = car(errset(getShellEnvVar("FONTCONFIG_FILE")))
+    cmd = if(stringp(cfg) && isFile(cfg) then
+            sprintf(nil "FONTCONFIG_FILE=%s fc-list -f '%%{file}\\t%%{postscriptname}\\n' 2>/dev/null"
+              cnV2NativeShellQuote(cfg))
+          else
+            "fc-list -f '%{file}\\t%{postscriptname}\\n' 2>/dev/null"
+          )
+    out = cnV2NativeRunCmd(cmd)
+    when(stringp(out) && strlen(out) > 0
+      lines = parseString(out "\r\n")
+      foreach(line lines
+        parts = parseString(line "\t")
+        when(length(parts) >= 2
+          fpath = cnV2NativeTrimStr(car(parts))
+          ps = cnV2NativeTrimStr(cadr(parts))
+          lowPath = lowerCase(fpath)
+          when(strlen(ps) > 0 && !index(ps " ") && !index(lowPath ".ttc") &&
+               (fpath == ttfPath || cnV2NativeCanonPath(fpath) == canon)
+            cnV2NativePathToPs[ttfPath] = ps
+            cnV2NativePathToPs[canon] = ps
+            return(ps)
+          )
+        )
+      )
+    )
+    return(nil)
+  )
+)
+
+; Resolve Fontconfig-verified PostScript name for a registered fontKey (nil if ineligible).
+procedure(cnV2NativePsForFontKey(fontKey @optional (queryFc nil))
+  let((srcPath ps)
+    srcPath = cnV2NativeEffectiveFontPath(fontKey)
+    when(stringp(srcPath)
+      ps = or(cnV2NativePathToPs[srcPath] cnV2NativePathToPs[cnV2NativeCanonPath(srcPath)])
+      when(null(ps) && queryFc
+        ps = cnV2NativeQueryPsInCurrentFc(srcPath)
+      )
+      when(stringp(ps) && strlen(ps) > 0 && !index(ps " ")
+        ps
+      )
+    )
+  )
+)
+
+procedure(cnV2NativeBuildMappingString()
+  let((parts slot ps)
+    parts = nil
+    foreach(slot cnV2NativeAllSlots
+      ps = cnV2NativeSlotToPs[slot]
+      when(stringp(ps) && strlen(ps) > 0
+        parts = cons(sprintf(nil "( %s , %s )" slot ps) parts)
+      )
+    )
+    when(dtpr(parts)
+      buildString(reverse(parts) " ")
+    )
+  )
+)
+
+; Discover single-face CJK fonts via Fontconfig (using variable-font-free config) and
+; deterministically assign all 8 OA font slots across registered fonts while leaving
+; unused slots free for dynamic runtime font registration.
+procedure(cnV2NativeDiscoverMapping(@optional (fcPath nil))
+  prog((scanRes bestReg bestBold preferredPairs pair fk targetSlot
+        ps fkeys slot freeSlot mapping)
+    when(stringp(cnV2NativeMappingOverride) && strlen(cnV2NativeMappingOverride) > 0
+      return(cnV2NativeMappingOverride)
+    )
+    when(stringp(cnV2NativeDiscoveredMap) && null(fcPath)
+      return(cnV2NativeDiscoveredMap)
     )
 
-    cnV2NativeDiscoveredMap = nil
-    return(nil)
+    scanRes = cnV2NativeScanFcFonts(fcPath)
+    bestReg = car(scanRes)
+    bestBold = cadr(scanRes)
+
+    cnV2NativeClearTable(cnV2NativeSlotMap)
+    cnV2NativeClearTable(cnV2NativeSlotToKey)
+    cnV2NativeClearTable(cnV2NativeSlotToPs)
+
+    ; 1. Deterministic preferred OA slot assignments for auto-discovered CJK fonts
+    preferredPairs = list(
+      list("sarasa-regular"  "stick")
+      list("sarasa-bold"     "roman")
+      list("noto-sc"         "gothic")
+      list("noto-serif-sc"   "fixed")
+      list("sarasa-semibold" "euroStyle")
+      list("chill-bitmap"    "milSpec")
+    )
+    foreach(pair preferredPairs
+      fk = car(pair)
+      targetSlot = cadr(pair)
+      ps = cnV2NativePsForFontKey(fk nil)
+      when(stringp(ps)
+        cnV2NativeSlotMap[fk] = targetSlot
+        cnV2NativeSlotToKey[targetSlot] = fk
+        cnV2NativeSlotToPs[targetSlot] = ps
+        when(isCallable('cnV2SetFontPsName)
+          cnV2SetFontPsName(fk ps)
+        )
+      )
+    )
+
+    ; 2. Guarantee stick / roman defaults when machine lacks Sarasa (e.g. Noto-only systems)
+    when(null(cnV2NativeSlotToPs["stick"]) && stringp(bestReg)
+      cnV2NativeSlotToPs["stick"] = bestReg
+      when(null(cnV2NativeSlotMap["sarasa-regular"])
+        cnV2NativeSlotMap["sarasa-regular"] = "stick"
+        cnV2NativeSlotToKey["stick"] = "sarasa-regular"
+      )
+    )
+    when(null(cnV2NativeSlotToPs["roman"]) && stringp(or(bestBold bestReg cnV2NativeSlotToPs["stick"]))
+      cnV2NativeSlotToPs["roman"] = or(bestBold bestReg cnV2NativeSlotToPs["stick"])
+      when(null(cnV2NativeSlotMap["sarasa-bold"]) && stringp(bestBold)
+        cnV2NativeSlotMap["sarasa-bold"] = "roman"
+        cnV2NativeSlotToKey["roman"] = "sarasa-bold"
+      )
+    )
+
+    ; 3. Assign any other registered single-face CJK fonts into remaining free OA slots
+    fkeys = if(isCallable('cnV2ListFonts) then car(errset(cnV2ListFonts())) else nil)
+    foreach(fk fkeys
+      when(null(cnV2NativeSlotMap[fk])
+        ps = cnV2NativePsForFontKey(fk nil)
+        when(stringp(ps)
+          ; Reuse existing slot if identical PS name already mapped, else claim next free slot
+          freeSlot = nil
+          foreach(slot cnV2NativeAllSlots
+            when(null(freeSlot) && cnV2NativeSlotToPs[slot] == ps
+              freeSlot = slot
+            )
+          )
+          unless(freeSlot
+            foreach(slot cnV2NativeAllSlots
+              when(null(freeSlot) && null(cnV2NativeSlotToPs[slot])
+                freeSlot = slot
+              )
+            )
+          )
+          when(freeSlot
+            cnV2NativeSlotMap[fk] = freeSlot
+            unless(cnV2NativeSlotToKey[freeSlot]
+              cnV2NativeSlotToKey[freeSlot] = fk
+            )
+            cnV2NativeSlotToPs[freeSlot] = ps
+            when(isCallable('cnV2SetFontPsName)
+              cnV2SetFontPsName(fk ps)
+            )
+          )
+        )
+      )
+    )
+
+    mapping = cnV2NativeBuildMappingString()
+    if(stringp(mapping) && strlen(mapping) > 0 then
+      cnV2NativeDiscoveredMap = mapping
+      return(mapping)
+    else
+      cnV2NativeDiscoveredMap = nil
+      return(nil)
+    )
+  )
+)
+
+; Sync cnV2NativeSlotToPs / cnV2NativeSlotToKey / cnV2NativeSlotMap from active mapping
+procedure(cnV2NativeSyncSlotMapFromCurrentMapping()
+  prog((curMap pairs p slot ps fkeys fk fontPs matchSlot)
+    unless(cnV2NativeSupportedP()
+      return(nil)
+    )
+    curMap = car(errset(envGetVal("graphic" "fontsOverrideMapping")))
+    unless(stringp(curMap) && strlen(curMap) > 0
+      return(nil)
+    )
+    pairs = cnV2NativeParseMapping(curMap)
+    unless(dtpr(pairs)
+      return(nil)
+    )
+    cnV2NativeClearTable(cnV2NativeSlotToPs)
+    cnV2NativeClearTable(cnV2NativeSlotToKey)
+    foreach(p pairs
+      slot = car(p)
+      ps = cadr(p)
+      when(stringp(slot) && stringp(ps) && !cnV2NativeIsBuiltinFont(ps)
+        cnV2NativeSlotToPs[slot] = ps
+      )
+    )
+    when(null(cnV2NativePathToPs->?)
+      cnV2NativeScanFcFonts()
+    )
+    cnV2NativeClearTable(cnV2NativeSlotMap)
+    fkeys = if(isCallable('cnV2ListFonts) then car(errset(cnV2ListFonts())) else nil)
+    foreach(fk fkeys
+      fontPs = cnV2NativePsForFontKey(fk nil)
+      when(stringp(fontPs)
+        matchSlot = nil
+        foreach(slot cnV2NativeAllSlots
+          when(null(matchSlot) && cnV2NativeSlotToPs[slot] == fontPs
+            matchSlot = slot
+          )
+        )
+        when(matchSlot
+          cnV2NativeSlotMap[fk] = matchSlot
+          unless(cnV2NativeSlotToKey[matchSlot]
+            cnV2NativeSlotToKey[matchSlot] = fk
+          )
+        )
+      )
+    )
+    ; Ensure default sarasa-regular / sarasa-bold work even with custom user external mapping
+    when(null(cnV2NativeSlotMap["sarasa-regular"]) && stringp(cnV2NativeSlotToPs["stick"])
+      cnV2NativeSlotMap["sarasa-regular"] = "stick"
+      unless(cnV2NativeSlotToKey["stick"] cnV2NativeSlotToKey["stick"] = "sarasa-regular")
+    )
+    when(null(cnV2NativeSlotMap["sarasa-bold"]) && stringp(cnV2NativeSlotToPs["roman"])
+      cnV2NativeSlotMap["sarasa-bold"] = "roman"
+      unless(cnV2NativeSlotToKey["roman"] cnV2NativeSlotToKey["roman"] = "sarasa-bold")
+    )
+    return(t)
+  )
+)
+
+procedure(cnV2NativeOnFontRegistered(fontKey)
+  when(stringp(fontKey) && tablep(cnV2NativeSlotMap)
+    remove(fontKey cnV2NativeSlotMap)
+  )
+  when(stringp(fontKey) && tablep(cnV2NativeUnpackedMap)
+    remove(fontKey cnV2NativeUnpackedMap)
+  )
+  t
+)
+
+; Attempt to claim a free OA slot dynamically for a newly registered single-face Fontconfig font.
+; Returns claimed OA slot string on success, or nil (marking 'cnV2HybridOverlay for Vector fallback).
+procedure(cnV2NativeClaimDynamicSlot(fontKey)
+  prog((ps slot freeSlot newMap)
+    unless(stringp(fontKey) && cnV2NativeIsReady()
+      return(nil)
+    )
+    ps = cnV2NativePsForFontKey(fontKey t)
+    unless(stringp(ps) && !member(ps cnV2NativePoisonedFonts)
+      cnV2NativeSlotMap[fontKey] = 'cnV2HybridOverlay
+      return(nil)
+    )
+
+    ; Reuse existing slot if identical PS name is already mapped
+    foreach(slot cnV2NativeAllSlots
+      when(cnV2NativeSlotToPs[slot] == ps
+        cnV2NativeSlotMap[fontKey] = slot
+        unless(cnV2NativeSlotToKey[slot] cnV2NativeSlotToKey[slot] = fontKey)
+        when(isCallable('cnV2SetFontPsName) cnV2SetFontPsName(fontKey ps))
+        return(slot)
+      )
+    )
+
+    ; Claim next free OA slot
+    freeSlot = nil
+    foreach(slot cnV2NativeAllSlots
+      when(null(freeSlot) && null(cnV2NativeSlotToPs[slot])
+        freeSlot = slot
+      )
+    )
+    unless(freeSlot
+      cnV2NativeSlotMap[fontKey] = 'cnV2HybridOverlay
+      return(nil)
+    )
+
+    cnV2NativeSlotMap[fontKey] = freeSlot
+    cnV2NativeSlotToKey[freeSlot] = fontKey
+    cnV2NativeSlotToPs[freeSlot] = ps
+    when(isCallable('cnV2SetFontPsName) cnV2SetFontPsName(fontKey ps))
+
+    newMap = cnV2NativeBuildMappingString()
+    when(stringp(newMap) && strlen(newMap) > 0
+      errset(envSetVal("graphic" "fontsOverrideMapping" 'string newMap))
+      cnV2NativeDiscoveredMap = newMap
+      cnV2NativeInvalidateCache()
+    )
+    return(freeSlot)
+  )
+)
+
+; Resolve the OA font slot ("stick", "roman", "gothic", "fixed", "euroStyle", "milSpec",
+; "script", "swedish") for a note's (fontKey, style) in IC25.1+ Native TrueType mode.
+; Returns nil when the font is NOT mapped in Native mode -> triggers seamless per-note
+; Vector Overlay hybrid fallback!
+procedure(cnV2NativeFontSlotForKey(fontKey @optional (style "stroke"))
+  prog((fk st boldSlot slot)
+    unless(cnV2NativeIsReady()
+      return(nil)
+    )
+    when(null(cnV2NativeSlotToPs->?)
+      cnV2NativeSyncSlotMapFromCurrentMapping()
+    )
+    fk = if(stringp(fontKey) && strlen(fontKey) > 0 then fontKey else "sarasa-regular")
+    st = if(isCallable('cnV2NormalizeStyle) then
+           cnV2NormalizeStyle(style)
+         else
+           if(style == "solid" then "solid" else "stroke")
+         )
+
+    ; Preserve intuitive Solid=Bold convenience when using default sarasa-regular
+    when(fk == "sarasa-regular" && st == "solid"
+      boldSlot = cnV2NativeSlotMap["sarasa-bold"]
+      when(stringp(boldSlot)
+        return(boldSlot)
+      )
+      when(stringp(cnV2NativeSlotToPs["roman"])
+        return("roman")
+      )
+    )
+
+    slot = cnV2NativeSlotMap[fk]
+    when(stringp(slot)
+      return(slot)
+    )
+    when(slot == 'cnV2HybridOverlay
+      return(nil)
+    )
+
+    return(cnV2NativeClaimDynamicSlot(fk))
+  )
+)
+
+; Return ordered list of all 8 OA slots: list(list(oaSlot fontKey psName) ...)
+procedure(cnV2NativeGetSlotAssignments()
+  let((out slot fk ps)
+    when(cnV2NativeIsReady() && null(cnV2NativeSlotToPs->?)
+      cnV2NativeSyncSlotMapFromCurrentMapping()
+    )
+    out = nil
+    foreach(slot cnV2NativeAllSlots
+      ps = cnV2NativeSlotToPs[slot]
+      fk = cnV2NativeSlotToKey[slot]
+      unless(stringp(ps) && strlen(ps) > 0 ps = nil)
+      unless(stringp(fk) && strlen(fk) > 0 fk = nil)
+      out = cons(list(slot fk ps) out)
+    )
+    reverse(out)
+  )
+)
+
+; Return list of registered fontKeys eligible for graphic.fontsOverrideMapping
+; (verified Fontconfig-resolvable single-face PostScript name).
+procedure(cnV2NativeEligibleFonts()
+  let((fkeys out fk ps)
+    when(null(cnV2NativePathToPs->?)
+      cnV2NativeScanFcFonts()
+    )
+    fkeys = if(isCallable('cnV2ListFonts) then car(errset(cnV2ListFonts())) else nil)
+    out = nil
+    foreach(fk fkeys
+      ps = cnV2NativePsForFontKey(fk t)
+      when(stringp(ps) && !member(ps cnV2NativePoisonedFonts)
+        out = cons(fk out)
+      )
+    )
+    reverse(out)
+  )
+)
+
+; Apply user-selected 8-slot assignment alist: '(("stick" "sarasa-regular") ("roman" "sarasa-bold") ...)
+; nil / "" / "(none)" unassigns a slot. Updates graphic.fontsOverrideMapping live and redraws all open schematics!
+procedure(cnV2NativeAssignSlots(slotAlist)
+  prog((newKeyBySlot newPsBySlot entry slot fk ps mappingStr)
+    unless(cnV2NativeSupportedP()
+      return(nil)
+    )
+    when(null(cnV2NativePathToPs->?)
+      cnV2NativeScanFcFonts()
+    )
+    newKeyBySlot = makeTable('cnV2NewSlotKey nil)
+    newPsBySlot = makeTable('cnV2NewSlotPs nil)
+
+    foreach(entry slotAlist
+      when(dtpr(entry) && stringp(car(entry)) && member(car(entry) cnV2NativeAllSlots)
+        slot = car(entry)
+        fk = if(dtpr(cdr(entry)) then cadr(entry) else nil)
+        when(stringp(fk) && strlen(fk) > 0 && fk != "(none)"
+          ps = cnV2NativePsForFontKey(fk t)
+          when(stringp(ps) && !member(ps cnV2NativePoisonedFonts)
+            newKeyBySlot[slot] = fk
+            newPsBySlot[slot] = ps
+            when(isCallable('cnV2SetFontPsName) cnV2SetFontPsName(fk ps))
+          )
+        )
+      )
+    )
+
+    cnV2NativeClearTable(cnV2NativeSlotMap)
+    cnV2NativeClearTable(cnV2NativeSlotToKey)
+    cnV2NativeClearTable(cnV2NativeSlotToPs)
+
+    foreach(slot cnV2NativeAllSlots
+      fk = newKeyBySlot[slot]
+      ps = newPsBySlot[slot]
+      when(stringp(fk) && stringp(ps)
+        cnV2NativeSlotToKey[slot] = fk
+        cnV2NativeSlotToPs[slot] = ps
+        ; Preserve first assigned slot for each fontKey in canonical slot order
+        unless(stringp(cnV2NativeSlotMap[fk])
+          cnV2NativeSlotMap[fk] = slot
+        )
+      )
+    )
+
+    mappingStr = cnV2NativeBuildMappingString()
+    if(stringp(mappingStr) && strlen(mappingStr) > 0 then
+      cnV2NativeDiscoveredMap = mappingStr
+      cnV2NativeApply(mappingStr)
+    else
+      ; All 8 slots cleared -> empty mapping (falls back safely to Vector Overlay)
+      cnV2NativeDiscoveredMap = nil
+      errset(envSetVal("graphic" "fontsOverrideMapping" 'string ""))
+      cnV2NativeInvalidateCache()
+    )
+
+    when(isCallable('cnV2RefreshAllOpenWindows)
+      errset(cnV2RefreshAllOpenWindows(t))
+    )
+    return(mappingStr)
+  )
+)
+
+; Return concise display badge for a fontKey in UI dropdowns:
+; "[Native: stick]" when mapped & Native TrueType mode active, else "[Vector Overlay]".
+procedure(cnV2NativeFontBadge(fontKey)
+  let((eff slot)
+    eff = if(isCallable('cnV2ResolveEngine) then car(errset(cnV2ResolveEngine())) else nil)
+    if(eff == 'native && cnV2NativeIsReady() then
+      when(null(cnV2NativeSlotToPs->?)
+        cnV2NativeSyncSlotMapFromCurrentMapping()
+      )
+      slot = when(stringp(fontKey) cnV2NativeSlotMap[fontKey])
+      if(stringp(slot) then
+        sprintf(nil "[Native: %s]" slot)
+      else
+        "[Vector Overlay]"
+      )
+    else
+      "[Vector Overlay]"
+    )
+  )
+)
+
+procedure(cnV2NativeSlotSummary()
+  let((parts slot fk ps)
+    when(cnV2NativeIsReady()
+      when(null(cnV2NativeSlotToPs->?)
+        cnV2NativeSyncSlotMapFromCurrentMapping()
+      )
+      parts = nil
+      foreach(slot cnV2NativeAllSlots
+        fk = cnV2NativeSlotToKey[slot]
+        ps = cnV2NativeSlotToPs[slot]
+        cond(
+          (stringp(fk) && stringp(ps)
+            parts = cons(sprintf(nil "%s=%s(%s)" slot fk ps) parts)
+          )
+          (stringp(ps)
+            parts = cons(sprintf(nil "%s=%s" slot ps) parts)
+          )
+        )
+      )
+      when(dtpr(parts)
+        buildString(reverse(parts) ", ")
+      )
+    )
   )
 )
 
@@ -558,6 +1303,9 @@ procedure(cnV2NativeRestore()
       )
       errset(envSetVal("graphic" "fontsOverrideEnable" 'boolean (cnV2NativePrevEnable != nil)))
       cnV2NativeSnapshotTaken = nil
+      cnV2NativeClearTable(cnV2NativeSlotMap)
+      cnV2NativeClearTable(cnV2NativeSlotToKey)
+      cnV2NativeClearTable(cnV2NativeSlotToPs)
       cnV2NativeInvalidateCache()
       cnV2NativeRedrawOpenWindows()
       t
@@ -676,6 +1424,7 @@ procedure(cnV2NativeAutoInit()
     curEn = car(errset(envGetVal("graphic" "fontsOverrideEnable")))
     curMap = car(errset(envGetVal("graphic" "fontsOverrideMapping")))
     when(curEn && cnV2NativeCurrentFcSafeP() && stringp(curMap) && cnV2NativeCustomFontsInMapping(curMap)
+      cnV2NativeSyncSlotMapFromCurrentMapping()
       cnV2NativeInvalidateCache()
       cnV2ApplyMaxLabelSize()
       return(t)

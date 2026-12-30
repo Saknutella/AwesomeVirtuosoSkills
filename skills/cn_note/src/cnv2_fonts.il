@@ -155,8 +155,8 @@ procedure(cnV2ParseMetaAlist(metaAlist)
 ;; 3. External Font Registry
 ;; ----------------------------------------------------------------------------
 
-procedure(cnV2RegisterFont(fontKey ttfPath @key (ttcIndex 0) (strokeCache nil) (solidCache nil))
-  prog((idx sCache fCache entry kStroke kSolid)
+procedure(cnV2RegisterFont(fontKey ttfPath @key (ttcIndex 0) (strokeCache nil) (solidCache nil) (psName nil))
+  prog((idx sCache fCache psStr entry kStroke kSolid)
     unless(stringp(fontKey) && strlen(fontKey) > 0
       warn("cnV2RegisterFont: fontKey must be a non-empty string: %L\n" fontKey)
       return(nil)
@@ -176,6 +176,7 @@ procedure(cnV2RegisterFont(fontKey ttfPath @key (ttcIndex 0) (strokeCache nil) (
              else
                sprintf(nil "%s/%s_solid.vdat" cnV2GetCacheDir() fontKey)
              )
+    psStr = if(stringp(psName) && strlen(psName) > 0 then psName else nil)
 
     entry = list(nil
       'fontKey fontKey
@@ -183,6 +184,7 @@ procedure(cnV2RegisterFont(fontKey ttfPath @key (ttcIndex 0) (strokeCache nil) (
       'ttcIndex idx
       'strokeCache sCache
       'solidCache fCache
+      'psName psStr
     )
     cnV2Fonts[fontKey] = entry
     unless(member(fontKey cnV2FontOrder)
@@ -199,7 +201,21 @@ procedure(cnV2RegisterFont(fontKey ttfPath @key (ttcIndex 0) (strokeCache nil) (
     remove(kStroke cnV2CacheLoaded)
     remove(kSolid cnV2CacheLoaded)
 
+    when(isCallable('cnV2NativeOnFontRegistered)
+      errset(cnV2NativeOnFontRegistered(fontKey))
+    )
+
     return(entry)
+  )
+)
+
+procedure(cnV2SetFontPsName(fontKey psName)
+  let((cfg)
+    cfg = when(stringp(fontKey) cnV2Fonts[fontKey])
+    when(dtpr(cfg) && stringp(psName) && strlen(psName) > 0
+      putprop(cfg psName 'psName)
+      psName
+    )
   )
 )
 
@@ -300,7 +316,7 @@ procedure(cnV2DiscoverFallbackCjkFont()
 )
 
 procedure(cnV2InitDefaultFonts()
-  let((cacheDir regTtf regIdx boldTtf boldIdx notoTtf fallbackInfo
+  let((cacheDir regTtf regIdx boldTtf boldIdx semiTtf notoTtf serifTtf chillTtf fallbackInfo
        regStroke regSolid boldStroke boldSolid)
     cacheDir = cnV2GetCacheDir()
     regStroke = strcat(cacheDir "/sarasa-regular_stroke.vdat")
@@ -347,12 +363,48 @@ procedure(cnV2InitDefaultFonts()
       )
     )
 
-    ; Also expose system Noto Sans CJK SC when installed and distinct from sarasa-regular
-    notoTtf = cnV2FindFontFile(list("NotoSansCJK-Regular.ttc" "NotoSansCJKsc-Regular.otf"))
-    when(notoTtf && notoTtf != regTtf && null(cnV2Fonts["noto-sc"])
+    ; Sarasa SemiBold (distinct medium-heavy weight when installed)
+    semiTtf = cnV2FindFontFile(list("SarasaUiSC-SemiBold.ttf" "SarasaGothicSC-SemiBold.ttf" "sarasa-ui-sc-semibold.ttf"))
+    when(semiTtf && isFile(semiTtf) && semiTtf != regTtf && semiTtf != boldTtf && null(cnV2Fonts["sarasa-semibold"])
+      cnV2RegisterFont("sarasa-semibold" semiTtf ?ttcIndex 0)
+    )
+
+    ; System Noto Sans CJK SC (backward-compatible key "noto-sc")
+    notoTtf = cnV2FindFontFile(list("NotoSansCJK-Regular.ttc" "NotoSansCJKsc-Regular.otf" "NotoSansSC-Regular.otf"))
+    unless(notoTtf
+      let((cand)
+        cand = cnV2FcMatchPath("Noto Sans CJK SC:style=Regular")
+        when(stringp(cand) && isFile(cand) && index(lowerCase(cand) "notosans")
+          notoTtf = cand
+        )
+      )
+    )
+    when(notoTtf && isFile(notoTtf) && notoTtf != regTtf && null(cnV2Fonts["noto-sc"])
       cnV2RegisterFont("noto-sc" notoTtf
         ?ttcIndex (if index(lowerCase(notoTtf) ".ttc") then 2 else 0)
       )
+    )
+
+    ; System Noto Serif CJK SC (distinct Songti/Serif style!)
+    serifTtf = cnV2FindFontFile(list("NotoSerifCJK-Regular.ttc" "NotoSerifCJKsc-Regular.otf" "NotoSerifSC-Regular.otf"))
+    unless(serifTtf
+      let((cand)
+        cand = cnV2FcMatchPath("Noto Serif CJK SC:style=Regular")
+        when(stringp(cand) && isFile(cand) && index(lowerCase(cand) "notoserif")
+          serifTtf = cand
+        )
+      )
+    )
+    when(serifTtf && isFile(serifTtf) && null(cnV2Fonts["noto-serif-sc"])
+      cnV2RegisterFont("noto-serif-sc" serifTtf
+        ?ttcIndex (if index(lowerCase(serifTtf) ".ttc") then 2 else 0)
+      )
+    )
+
+    ; Optional ChillBitmap pixel CJK font when installed
+    chillTtf = cnV2FindFontFile(list("ChillBitmap_16px.ttf" "ChillBitmap_7px.ttf"))
+    when(chillTtf && isFile(chillTtf) && null(cnV2Fonts["chill-bitmap"])
+      cnV2RegisterFont("chill-bitmap" chillTtf ?ttcIndex 0)
     )
 
     cnV2ListFonts()
@@ -397,6 +449,7 @@ procedure(cnV2GetFontInfo(fontKey)
         'ttfPath cfg->ttfPath
         'ttfExists (if stringp(cfg->ttfPath) && isFile(cfg->ttfPath) then t else nil)
         'ttcIndex cfg->ttcIndex
+        'psName cfg->psName
         'strokeCache sPath
         'solidCache fPath
         'strokeCacheExists (if stringp(sPath) && isFile(sPath) then t else nil)

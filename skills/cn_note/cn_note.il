@@ -484,6 +484,7 @@ procedure(cnV2IsV2Label(obj)
     dbobjectp(obj)
     car(errset(obj~>objType)) == "label"
     cnV2GetPropVal(obj "cnV2Magic") == "cnfont_v2"
+    cnV2GetPropVal(obj "cnV2Role") != "hitbox"
   )
 )
 
@@ -542,26 +543,34 @@ procedure(cnV2ResolveNoteGroup(obj)
 )
 
 ;; Resolve the selectable bboxRect inside the note's figGroup (or nil for legacy label-only notes).
-procedure(cnV2ResolveNoteBoxRect(obj)
-  prog((fg fallbackRect f otype)
+procedure(cnV2ResolveNoteHitbox(obj)
+  prog((fg legacyRect f otype role)
     fg = cnV2ResolveNoteGroup(obj)
     unless(fg
       return(nil)
     )
-    fallbackRect = nil
+    legacyRect = nil
     foreach(f car(errset(fg~>figs))
       otype = car(errset(f~>objType))
+      role = cnV2GetPropVal(f "cnV2Role")
+      when(otype == "label" && role == "hitbox"
+        return(f)
+      )
       when(otype == "rect"
-        when(cnV2GetPropVal(f "cnV2Role") == "bbox"
-          return(f)
+        when(role == "bbox"
+          legacyRect = f
         )
-        unless(fallbackRect
-          fallbackRect = f
+        unless(legacyRect
+          legacyRect = f
         )
       )
     )
-    return(fallbackRect)
+    return(legacyRect)
   )
+)
+
+procedure(cnV2ResolveNoteBoxRect(obj)
+  cnV2ResolveNoteHitbox(obj)
 )
 
 ;; True for ANY component of a cnfont_v2 note (figGroup, bboxRect, or fallbackLabel).
@@ -988,6 +997,144 @@ procedure(cnV2FallbackBBox(pt height)
 ;;   - Shows clean ASCII fallback when opened WITHOUT SKILL (schCheck => (0 0))
 ;;   - Auto-renders crisp IC25.1+ Native TrueType via geAddHilightLabel on IC25.1+
 ;;   - Auto-renders Pre-IC25.1 External TTF Vector Overlay on IC6.1/IC23.1 (or when toggled)
+procedure(cnV2CountTextLines(str)
+  let((cnt i n)
+    cnt = 1
+    n = if(stringp(str) then strlen(str) else 0)
+    for(i 1 n
+      when(substring(str i 1) == "\n"
+        cnt = cnt + 1
+      )
+    )
+    cnt
+  )
+)
+
+procedure(cnV2MakeSpaceGrid(nCols nLines)
+  let((cols lns row i rows)
+    cols = max(1 min(400 fix(nCols)))
+    lns = max(1 min(100 fix(nLines)))
+    row = ""
+    for(i 1 cols
+      row = strcat(row " ")
+    )
+    rows = nil
+    for(i 1 lns
+      rows = cons(row rows)
+    )
+    buildString(rows "\n")
+  )
+)
+
+;; 1-step exact width calibration (~0.05ms) for an invisible space-only OA hitbox label
+;; on ("text" "drawing"): zero visible pixels when unselected, natively clickable inside
+;; the text region, and triggers Cadence's exact native white selection box when selected!
+procedure(cnV2CalibrateHitboxLabel(hbLbl textStr height font styleStr justify orient targetBB)
+  prog((dbu cv pad boxW boxH rot90 spanX spanY oaFont
+        bb10 h10 newH bb2 w2 nCols bb3 w3)
+    unless(hbLbl && isCallable('dbobjectp) && dbobjectp(hbLbl)
+      return(nil)
+    )
+    cv = car(errset(hbLbl~>cellView))
+    dbu = when(cv car(errset(cv~>DBUPerUU)))
+    unless(numberp(dbu) && dbu > 0 dbu = 160.0)
+    dbu = float(dbu)
+    height = if(numberp(height) && height > 0.0 then float(height) else 0.1)
+    pad = max(0.20 * height 2.0 / dbu)
+
+    rot90 = or(orient == "R90" orient == "R270" orient == "MXR90" orient == "MYR90")
+    if(dtpr(targetBB) && length(targetBB) == 2 && dtpr(car(targetBB)) && dtpr(cadr(targetBB)) then
+      boxW = abs(float(caadr(targetBB)) - float(caar(targetBB)))
+      boxH = abs(float(cadadr(targetBB)) - float(cadar(targetBB)))
+      spanX = max(height * 0.70 ((if rot90 then boxH else boxW) - 1.8 * pad))
+      spanY = max(height * 0.90 ((if rot90 then boxW else boxH) - 1.8 * pad))
+    else
+      spanX = max(height * 0.80 float(strlen(or(textStr " "))) * height * 0.6)
+      spanY = max(height * 1.10 float(cnV2CountTextLines(textStr)) * height * 1.35)
+    )
+
+    oaFont = if(isCallable('cnV2ResolveNativeSlot) then
+               or(car(errset(cnV2ResolveNativeSlot(font styleStr))) "stick")
+             else
+               if(styleStr == "solid" then "roman" else "stick")
+             )
+
+    ; Always use 2 lines of spaces ("   \n   ") so even 1-line notes have full 2D height
+    ; (FreeType space glyph has 0 vertical ascent on a 1-line label, whereas a 2-line space
+    ; grid produces an exact full-height clickable rectangle with 0 visible pixels!).
+    errset(hbLbl~>font = oaFont)
+    errset(hbLbl~>height = height)
+    errset(hbLbl~>justify = justify)
+    errset(hbLbl~>orient = "R0")
+    errset(hbLbl~>isOverbar = nil)
+    errset(hbLbl~>isDrafted = nil)
+    errset(hbLbl~>theLabel = cnV2MakeSpaceGrid(10 2))
+
+    ; Step 1: Calibrate label height so 2-line vertical span matches exact spanY
+    bb10 = car(errset(hbLbl~>bBox))
+    h10 = when(dtpr(bb10) && length(bb10) == 2
+            abs(float(cadadr(bb10)) - float(cadar(bb10)))
+          )
+    when(numberp(h10) && h10 > 1e-5
+      newH = max(2.0 / dbu float(round((height * spanY / h10) * dbu)) / dbu)
+      errset(hbLbl~>height = newH)
+    )
+
+    ; Step 2: Calibrate space column count so horizontal span matches exact spanX (with 1-step refinement)
+    bb2 = car(errset(hbLbl~>bBox))
+    w2 = when(dtpr(bb2) && length(bb2) == 2
+           abs(float(caadr(bb2)) - float(caar(bb2)))
+         )
+    nCols = if(numberp(w2) && w2 > 1e-5 then
+              max(1 min(400 round(10.0 * spanX / w2)))
+            else
+              max(1 min(400 round(spanX / max(0.01 height * 0.5))))
+            )
+    errset(hbLbl~>theLabel = cnV2MakeSpaceGrid(nCols 2))
+    bb3 = car(errset(hbLbl~>bBox))
+    w3 = when(dtpr(bb3) && length(bb3) == 2
+           abs(float(caadr(bb3)) - float(caar(bb3)))
+         )
+    when(numberp(w3) && w3 > 1e-5 && abs(w3 - spanX) > 2.0 / dbu
+      nCols = max(1 min(400 round(float(nCols) * spanX / w3)))
+      errset(hbLbl~>theLabel = cnV2MakeSpaceGrid(nCols 2))
+    )
+
+    errset(hbLbl~>orient = orient)
+    return(car(errset(hbLbl~>bBox)))
+  )
+)
+
+procedure(cnV2CreateHitboxLabel(cv pt textStr height font styleStr justify orient targetBB)
+  prog((hbLbl oaFont)
+    unless(cv && isCallable('dbCreateLabel)
+      return(nil)
+    )
+    oaFont = if(isCallable('cnV2ResolveNativeSlot) then
+               or(car(errset(cnV2ResolveNativeSlot(font styleStr))) "stick")
+             else
+               if(styleStr == "solid" then "roman" else "stick")
+             )
+    hbLbl = car(errset(dbCreateLabel(
+      cv
+      list("text" "drawing")
+      list(float(car(pt)) float(cadr(pt)))
+      " "
+      justify
+      "R0"
+      oaFont
+      float(height)
+    )))
+    unless(hbLbl
+      return(nil)
+    )
+    errset(dbReplaceProp(hbLbl "cnV2Magic" "string" "cnfont_v2"))
+    errset(dbReplaceProp(hbLbl "cnV2Role" "string" "hitbox"))
+    cnV2CalibrateHitboxLabel(hbLbl textStr height font styleStr justify orient targetBB)
+    return(hbLbl)
+  )
+)
+
 procedure(cnV2CreateNote(cv pt text
                          @key (height 0.1) (font "sarasa-regular")
                               (style "stroke") (color "white")
@@ -1052,16 +1199,30 @@ procedure(cnV2CreateNote(cv pt text
       paddedBB = cnV2FallbackBBox(pt height)
     )
 
-    ;; Fit hidden fallbackLabel strictly inside paddedBB so fg~>bBox == bboxRect~>bBox!
-    cnV2FitFallbackLabelInBox(lbl paddedBB)
-
     fg = nil
-    when(isCallable('dbCreateRect) && isCallable('dbCreateFigGroup) && isCallable('dbAddFigToFigGroup)
-      boxLpp = cnV2ResolveBoxLpp(cv)
-      rect = car(errset(dbCreateRect(cv boxLpp paddedBB)))
+    when(isCallable('dbCreateFigGroup) && isCallable('dbAddFigToFigGroup)
+      rect = cnV2CreateHitboxLabel(cv pt textStr height font styleStr justify orient paddedBB)
+      if(rect then
+        ;; Fit hidden fallbackLabel strictly inside invisible hitboxLbl~>bBox so
+        ;; fg~>bBox == hitboxLbl~>bBox (ZERO visible border when unselected, native
+        ;; Cadence white selection highlight box when clicked/selected!).
+        let((hbBox)
+          hbBox = car(errset(rect~>bBox))
+          cnV2FitFallbackLabelInBox(lbl (if dtpr(hbBox) then hbBox else paddedBB))
+        )
+      else
+        ;; Ultimate fallback if hitbox label could not be created
+        cnV2FitFallbackLabelInBox(lbl paddedBB)
+        when(isCallable('dbCreateRect)
+          boxLpp = cnV2ResolveBoxLpp(cv)
+          rect = car(errset(dbCreateRect(cv boxLpp paddedBB)))
+          when(rect
+            errset(dbReplaceProp(rect "cnV2Magic" "string" "cnfont_v2"))
+            errset(dbReplaceProp(rect "cnV2Role" "string" "bbox"))
+          )
+        )
+      )
       when(rect
-        errset(dbReplaceProp(rect "cnV2Magic" "string" "cnfont_v2"))
-        errset(dbReplaceProp(rect "cnV2Role" "string" "bbox"))
         fgName = cnV2UniqueFigGroupName(cv "cnV2Note")
         fg = car(errset(dbCreateFigGroup(cv fgName t list(float(car(pt)) float(cadr(pt))) "R0")))
         if(fg then
@@ -1073,6 +1234,9 @@ procedure(cnV2CreateNote(cv pt text
           errset(dbDeleteObject(rect))
         )
       )
+    )
+    unless(fg
+      cnV2FitFallbackLabelInBox(lbl paddedBB)
     )
 
     cnV2RefreshAfterMutation(cv allowIpc)
@@ -1157,10 +1321,33 @@ procedure(cnV2EditNote(obj
     when(isCallable('cnV2ComputeNoteBBox)
       newBB = car(errset(cnV2ComputeNoteBBox(cv lbl allowIpc)))
       when(dtpr(newBB)
-        when(rect
-          errset(rect~>bBox = newBB)
+        let((hbBox ptCur)
+          hbBox = newBB
+          ptCur = car(errset(lbl~>xy))
+          cond(
+            (rect && car(errset(rect~>objType)) == "label"
+              when(dtpr(ptCur) errset(rect~>xy = ptCur))
+              hbBox = or(cnV2CalibrateHitboxLabel(rect newText newH newFont newStyle newJust newOrient newBB) newBB)
+            )
+            (rect && car(errset(rect~>objType)) == "rect" && fg && dtpr(ptCur)
+              ; Seamlessly upgrade legacy warm-tan bbox rect -> invisible space-only hitbox label!
+              let((newHb)
+                newHb = cnV2CreateHitboxLabel(cv ptCur newText newH newFont newStyle newJust newOrient newBB)
+                if(newHb then
+                  errset(dbAddFigToFigGroup(fg newHb))
+                  errset(dbDeleteObject(rect))
+                  hbBox = or(car(errset(newHb~>bBox)) newBB)
+                else
+                  errset(rect~>bBox = newBB)
+                )
+              )
+            )
+            (rect
+              errset(rect~>bBox = newBB)
+            )
+          )
+          cnV2FitFallbackLabelInBox(lbl hbBox)
         )
-        cnV2FitFallbackLabelInBox(lbl newBB)
       )
     )
 
@@ -1382,18 +1569,26 @@ procedure(cnV2Status(@optional (silent nil))
       "(no active schematic window)"
     )
 
-    lines = list(
-      "=== CN Note Status (Unified IC25.1+ Native TTF / Pre-IC25.1 Vector Overlay) ==="
-      sprintf(nil "Root Dir         : %s" cnV2RootDir)
-      sprintf(nil "Virtuoso         : %s" ver)
-      sprintf(nil "Render Engine    : %s -> %s" symbolToString(reqEng) symbolToString(effEng))
-      sprintf(nil "Native TTF Engine: %s" natLine)
-      sprintf(nil "Fallback LPP     : %L (alt: %L)" cnV2FallbackLpp cnV2FallbackLppAlt)
-      sprintf(nil "Select Box LPP   : %L (alt: %L)" cnV2BoxLpp cnV2BoxLppAlt)
-      sprintf(nil "Fallback Preview : %s" previewStr)
-      sprintf(nil "Registered Fonts : %s" fontLine)
-      sprintf(nil "IPC Vectorizer   : available=%L python=%s" ipcAvail pyExe)
-      sprintf(nil "Active CellView  : %s" cvDesc)
+    let((slotSum)
+      slotSum = if(isCallable('cnV2NativeSlotSummary) then car(errset(cnV2NativeSlotSummary())) else nil)
+      lines = list(
+        "=== CN Note Status (Unified IC25.1+ Native TTF / Pre-IC25.1 Vector Overlay) ==="
+        sprintf(nil "Root Dir         : %s" cnV2RootDir)
+        sprintf(nil "Virtuoso         : %s" ver)
+        sprintf(nil "Render Engine    : %s -> %s" symbolToString(reqEng) symbolToString(effEng))
+        sprintf(nil "Native TTF Engine: %s" natLine)
+      )
+      when(stringp(slotSum) && strlen(slotSum) > 0
+        lines = append(lines list(sprintf(nil "Native Font Slots: %s" slotSum)))
+      )
+      lines = append(lines list(
+        sprintf(nil "Fallback LPP     : %L (alt: %L)" cnV2FallbackLpp cnV2FallbackLppAlt)
+        sprintf(nil "Select Box LPP   : %L (alt: %L)" cnV2BoxLpp cnV2BoxLppAlt)
+        sprintf(nil "Fallback Preview : %s" previewStr)
+        sprintf(nil "Registered Fonts : %s" fontLine)
+        sprintf(nil "IPC Vectorizer   : available=%L python=%s" ipcAvail pyExe)
+        sprintf(nil "Active CellView  : %s" cvDesc)
+      ))
     )
 
     msg = buildString(lines "\n")
@@ -1455,6 +1650,27 @@ unless(boundp('cnV2SavedWinMaxLabelSize) && tablep(cnV2SavedWinMaxLabelSize)
 unless(boundp('cnV2NativePoisonedFonts)   cnV2NativePoisonedFonts = nil)
 unless(boundp('cnV2NativeStartupChecked)  cnV2NativeStartupChecked = nil)
 unless(boundp('cnV2NativeStartupPoisoned) cnV2NativeStartupPoisoned = nil)
+unless(boundp('cnV2NativeAllSlots)
+  cnV2NativeAllSlots = list("stick" "roman" "gothic" "fixed" "euroStyle" "milSpec" "script" "swedish")
+)
+unless(boundp('cnV2NativeSlotMap) && tablep(cnV2NativeSlotMap)
+  cnV2NativeSlotMap = makeTable('cnV2NativeSlotMap nil)
+)
+unless(boundp('cnV2NativeSlotToKey) && tablep(cnV2NativeSlotToKey)
+  cnV2NativeSlotToKey = makeTable('cnV2NativeSlotToKey nil)
+)
+unless(boundp('cnV2NativeSlotToPs) && tablep(cnV2NativeSlotToPs)
+  cnV2NativeSlotToPs = makeTable('cnV2NativeSlotToPs nil)
+)
+unless(boundp('cnV2NativePathToPs) && tablep(cnV2NativePathToPs)
+  cnV2NativePathToPs = makeTable('cnV2NativePathToPs nil)
+)
+unless(boundp('cnV2NativeUnpackedMap) && tablep(cnV2NativeUnpackedMap)
+  cnV2NativeUnpackedMap = makeTable('cnV2NativeUnpackedMap nil)
+)
+unless(boundp('cnV2NativeFontsDir)
+  cnV2NativeFontsDir = nil
+)
 
 ; Built-in Virtuoso font names (IDs 1..24) that never invoke Fontconfig
 ; and do NOT provide CJK glyphs.
@@ -1708,14 +1924,262 @@ procedure(cnV2NativeRedrawOpenWindows()
 )
 
 ;; ----------------------------------------------------------------------------
-;; 4. Auto-Generated fonts_no_vf.conf & Dynamic Single-Face CJK Discovery
+;; 4. Auto-Generated fonts_no_vf.conf, TTC Unpacker & Multi-Slot CJK Discovery
 ;; ----------------------------------------------------------------------------
 
-; Write the 3-line variable-font rejection XML inside cnV2GetToolsDir()
-; (falling back to /tmp/cn_note_<user>_fc/ if tools dir is read-only).
+procedure(cnV2NativeTrimStr(str)
+  let((res)
+    res = if(stringp(str) then str else "")
+    while(strlen(res) > 0 && member(substring(res 1 1) list(" " "\t" "\r" "\n"))
+      res = substring(res 2 strlen(res) - 1)
+    )
+    while(strlen(res) > 0 && member(substring(res strlen(res) 1) list(" " "\t" "\r" "\n"))
+      res = substring(res 1 strlen(res) - 1)
+    )
+    res
+  )
+)
+
+procedure(cnV2NativeCanonPath(path)
+  let((c)
+    if(stringp(path) && strlen(path) > 0 then
+      c = if(isCallable('simplifyFilename) then car(errset(simplifyFilename(path))) else path)
+      if(stringp(c) && strlen(c) > 0 then c else path)
+    else
+      ""
+    )
+  )
+)
+
+procedure(cnV2NativeSanitizeStem(str)
+  let((out i n ch code)
+    out = nil
+    n = if(stringp(str) then strlen(str) else 0)
+    for(i 1 n
+      ch = substring(str i 1)
+      code = charToInt(stringToSymbol(ch))
+      if((code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code == 95 then
+        out = cons(ch out)
+      else
+        out = cons("_" out)
+      )
+    )
+    if(dtpr(out) then buildString(reverse(out) "") else "font")
+  )
+)
+
+procedure(cnV2NativeShellQuote(str)
+  let((out i n ch)
+    if(!stringp(str) then
+      "''"
+    else
+      if(!index(str "'") then
+        strcat("'" str "'")
+      else
+        out = list("'")
+        n = strlen(str)
+        for(i 1 n
+          ch = substring(str i 1)
+          if(ch == "'" then
+            out = cons("'\"'\"'" out)
+          else
+            out = cons(ch out)
+          )
+        )
+        out = cons("'" out)
+        buildString(reverse(out) "")
+      )
+    )
+  )
+)
+
+procedure(cnV2NativeFileHasDirP(path fontsDir)
+  prog((port line needle found)
+    unless(stringp(path) && isFile(path) && stringp(fontsDir) && strlen(fontsDir) > 0
+      return(nil)
+    )
+    needle = sprintf(nil "<dir>%s</dir>" fontsDir)
+    port = car(errset(infile(path)))
+    unless(port return(nil))
+    found = nil
+    while(!found && gets(line port)
+      when(index(line needle)
+        found = t
+      )
+    )
+    close(port)
+    return(found)
+  )
+)
+
+procedure(cnV2NativeRunCmd(cmd)
+  prog((cid chunks chunk done tries)
+    unless(isCallable('ipcBeginProcess) && isCallable('ipcWaitForProcess) &&
+           isCallable('ipcReadProcess) && isCallable('ipcKillProcess)
+      return(nil)
+    )
+    cid = car(errset(ipcBeginProcess(cmd)))
+    unless(cid return(nil))
+    errset(ipcWaitForProcess(cid))
+    chunks = nil
+    done = nil
+    tries = 0
+    while(!done && tries < 20
+      chunk = car(errset(ipcReadProcess(cid 1)))
+      cond(
+        (stringp(chunk) && strlen(chunk) > 0
+          chunks = cons(chunk chunks)
+        )
+        (null(chunk)
+          done = t
+        )
+        (t
+          when(!isCallable('ipcIsAliveProcess) || !car(errset(ipcIsAliveProcess(cid)))
+            done = t
+          )
+        )
+      )
+      tries = tries + 1
+    )
+    errset(ipcKillProcess(cid))
+    return(buildString(reverse(chunks) ""))
+  )
+)
+
+; Pure-Python stdlib struct TTC unpacker (zero fontTools dependency, idempotent skip).
+; Extracts single-face .otf/.ttf from registered .ttc collections (e.g. NotoSansCJK /
+; NotoSerifCJK idx 2) into <fontsDir>/ so Virtuoso's face_index=0 FreeType loader
+; renders Simplified Chinese cleanly.
+procedure(cnV2NativeUnpackRegisteredTtcs(fontsDir)
+  prog((fkeys fk cfg idx stem otfCand ttfCand pending
+        pyCmd pyScript port pyCode argsList item cmd out lines line parts outPath flen)
+    unless(stringp(fontsDir) && strlen(fontsDir) > 0 && isDir(fontsDir)
+      return(nil)
+    )
+    unless(isCallable('cnV2ListFonts) && boundp('cnV2Fonts) && tablep(cnV2Fonts)
+      return(nil)
+    )
+
+    fkeys = car(errset(cnV2ListFonts()))
+    pending = nil
+    foreach(fk fkeys
+      cfg = cnV2Fonts[fk]
+      when(dtpr(cfg) && stringp(cfg->ttfPath) && isFile(cfg->ttfPath) &&
+           index(lowerCase(cfg->ttfPath) ".ttc")
+        idx = if(fixp(cfg->ttcIndex) && cfg->ttcIndex >= 0 then cfg->ttcIndex else 0)
+        stem = sprintf(nil "cn_%s_idx%d" cnV2NativeSanitizeStem(fk) idx)
+        otfCand = sprintf(nil "%s/%s.otf" fontsDir stem)
+        ttfCand = sprintf(nil "%s/%s.ttf" fontsDir stem)
+        cond(
+          (isFile(otfCand) && numberp(flen = car(errset(fileLength(otfCand)))) && flen > 1024
+            cnV2NativeUnpackedMap[fk] = otfCand
+          )
+          (isFile(ttfCand) && numberp(flen = car(errset(fileLength(ttfCand)))) && flen > 1024
+            cnV2NativeUnpackedMap[fk] = ttfCand
+          )
+          (t
+            pending = cons(list(fk cfg->ttfPath idx sprintf(nil "%s/%s" fontsDir stem)) pending)
+          )
+        )
+      )
+    )
+
+    unless(dtpr(pending)
+      return(t)
+    )
+
+    ; Write compact pure-Python stdlib struct TTC extractor into <fontsDir>/unpack_ttc.py
+    ; so ipcBeginProcess executes a clean single-line command (zero newlines in sh cmd!).
+    pyScript = strcat(fontsDir "/unpack_ttc.py")
+    unless(isFile(pyScript) && numberp(flen = car(errset(fileLength(pyScript)))) && flen > 100
+      pyCode = buildString(list(
+        "import struct, sys, os"
+        "a = sys.argv[1:]"
+        "i = 0"
+        "while i + 3 < len(a):"
+        "    fk, src, idx, stem = a[i], a[i+1], int(a[i+2]), a[i+3]"
+        "    i += 4"
+        "    try:"
+        "        with open(src, 'rb') as f:"
+        "            d = f.read()"
+        "        if d[:4] != b'ttcf':"
+        "            continue"
+        "        n = struct.unpack_from('>I', d, 8)[0]"
+        "        if idx < 0 or idx >= n:"
+        "            continue"
+        "        off = struct.unpack_from('>I', d, 12 + 4 * idx)[0]"
+        "        sfnt, nt, sr, es, rs = struct.unpack_from('>4sHHHH', d, off)"
+        "        ext = '.otf' if sfnt == b'OTTO' else '.ttf'"
+        "        dst = stem + ext"
+        "        cur = 12 + 16 * nt"
+        "        hdr = [struct.pack('>4sHHHH', sfnt, nt, sr, es, rs)]"
+        "        body = []"
+        "        for k in range(nt):"
+        "            tag, cs, to, tl = struct.unpack_from('>4sIII', d, off + 12 + 16 * k)"
+        "            hdr.append(struct.pack('>4sIII', tag, cs, cur, tl))"
+        "            pad = (4 - (tl % 4)) % 4"
+        "            body.append(d[to:to + tl] + b'\\x00' * pad)"
+        "            cur += tl + pad"
+        "        tmp = dst + '.tmp'"
+        "        with open(tmp, 'wb') as out:"
+        "            out.write(b''.join(hdr + body))"
+        "        os.replace(tmp, dst)"
+        "        print(fk + '\\t' + dst)"
+        "    except Exception:"
+        "        pass"
+      ) "\n")
+      port = car(errset(outfile(pyScript)))
+      unless(port
+        return(nil)
+      )
+      fprintf(port "%s\n" pyCode)
+      close(port)
+    )
+
+    ; Prefer system /usr/bin/python3 (clean stdlib struct, ~15ms), fallback to cnV2FindPython()
+    pyCmd = cond(
+      (isFile("/usr/bin/python3") "env -u LD_LIBRARY_PATH /usr/bin/python3")
+      (isCallable('cnV2FindPython) && stringp(car(errset(cnV2FindPython())))
+        cnV2NativeShellQuote(car(errset(cnV2FindPython())))
+      )
+      (t "python3")
+    )
+
+    argsList = nil
+    foreach(item reverse(pending)
+      argsList = cons(cnV2NativeShellQuote(nth(0 item)) argsList)
+      argsList = cons(cnV2NativeShellQuote(nth(1 item)) argsList)
+      argsList = cons(sprintf(nil "%d" nth(2 item)) argsList)
+      argsList = cons(cnV2NativeShellQuote(nth(3 item)) argsList)
+    )
+    cmd = sprintf(nil "%s %s %s 2>/dev/null"
+      pyCmd
+      cnV2NativeShellQuote(pyScript)
+      buildString(reverse(argsList) " "))
+
+    out = cnV2NativeRunCmd(cmd)
+    when(stringp(out) && strlen(out) > 0
+      lines = parseString(out "\r\n")
+      foreach(line lines
+        parts = parseString(line "\t")
+        when(length(parts) >= 2
+          fk = cnV2NativeTrimStr(car(parts))
+          outPath = cnV2NativeTrimStr(cadr(parts))
+          when(strlen(fk) > 0 && strlen(outPath) > 0 && isFile(outPath)
+            cnV2NativeUnpackedMap[fk] = outPath
+          )
+        )
+      )
+    )
+    return(t)
+  )
+)
+
+; Write fonts_no_vf.conf (with <dir><fontsDir></dir> + variable=true rejection) inside
+; cnV2GetToolsDir() when under /tmp (bundled mode), else /tmp/cn_note_<user>_fc/.
 ; Never touches ~/.config/fontconfig/ or ~/.cdsenv.
 procedure(cnV2NativeEnsureFcConfig()
-  prog((toolsDir dir userName fcPath port xml tmpRoot)
+  prog((toolsDir dir fontsDir userName fcPath port xml tmpRoot)
     toolsDir = if(isCallable('cnV2GetToolsDir) then cnV2GetToolsDir() else "")
     when(stringp(toolsDir) && strlen(toolsDir) > 0 && !isDir(toolsDir) && isCallable('cnV2EnsureBundledTools)
       car(errset(cnV2EnsureBundledTools()))
@@ -1736,8 +2200,19 @@ procedure(cnV2NativeEnsureFcConfig()
         errset(createDir(dir))
       )
     )
+
+    fontsDir = strcat(dir "/fonts")
+    unless(isDir(fontsDir)
+      errset(createDir(fontsDir))
+    )
+    when(isDir(fontsDir)
+      cnV2NativeFontsDir = fontsDir
+      cnV2NativeUnpackRegisteredTtcs(fontsDir)
+    )
+
     fcPath = strcat(dir "/fonts_no_vf.conf")
-    when(isFile(fcPath) && cnV2NativeFileRejectsVfP(fcPath)
+    when(isFile(fcPath) && cnV2NativeFileRejectsVfP(fcPath) &&
+         (!isDir(fontsDir) || cnV2NativeFileHasDirP(fcPath fontsDir))
       return(fcPath)
     )
 
@@ -1746,6 +2221,7 @@ procedure(cnV2NativeEnsureFcConfig()
       "<!DOCTYPE fontconfig SYSTEM \"urn:fontconfig:fonts.dtd\">"
       "<fontconfig>"
       "  <include ignore_missing=\"yes\">/etc/fonts/fonts.conf</include>"
+      (if isDir(fontsDir) then sprintf(nil "  <dir>%s</dir>" fontsDir) else "")
       "  <selectfont>"
       "    <rejectfont>"
       "      <pattern>"
@@ -1765,10 +2241,30 @@ procedure(cnV2NativeEnsureFcConfig()
       unless(isDir(dir)
         errset(createDir(dir))
       )
-      fcPath = strcat(dir "/fonts_no_vf.conf")
-      when(isFile(fcPath) && cnV2NativeFileRejectsVfP(fcPath)
-        return(fcPath)
+      fontsDir = strcat(dir "/fonts")
+      unless(isDir(fontsDir)
+        errset(createDir(fontsDir))
       )
+      when(isDir(fontsDir)
+        cnV2NativeFontsDir = fontsDir
+        cnV2NativeUnpackRegisteredTtcs(fontsDir)
+      )
+      fcPath = strcat(dir "/fonts_no_vf.conf")
+      xml = buildString(list(
+        "<?xml version=\"1.0\"?>"
+        "<!DOCTYPE fontconfig SYSTEM \"urn:fontconfig:fonts.dtd\">"
+        "<fontconfig>"
+        "  <include ignore_missing=\"yes\">/etc/fonts/fonts.conf</include>"
+        (if isDir(fontsDir) then sprintf(nil "  <dir>%s</dir>" fontsDir) else "")
+        "  <selectfont>"
+        "    <rejectfont>"
+        "      <pattern>"
+        "        <patelt name=\"variable\"><bool>true</bool></patelt>"
+        "      </pattern>"
+        "    </rejectfont>"
+        "  </selectfont>"
+        "</fontconfig>"
+      ) "\n")
       port = car(errset(outfile(fcPath)))
     )
     unless(port
@@ -1780,66 +2276,31 @@ procedure(cnV2NativeEnsureFcConfig()
   )
 )
 
-procedure(cnV2NativeRunCmd(cmd)
-  prog((cid chunks chunk done tries)
-    unless(isCallable('ipcBeginProcess) && isCallable('ipcWaitForProcess) &&
-           isCallable('ipcReadProcess) && isCallable('ipcKillProcess)
-      return(nil)
-    )
-    cid = car(errset(ipcBeginProcess(cmd)))
-    unless(cid return(nil))
-    errset(ipcWaitForProcess(cid))
-    chunks = nil
-    done = nil
-    tries = 0
-    while(!done && tries < 10
-      chunk = car(errset(ipcReadProcess(cid 1)))
-      cond(
-        (stringp(chunk) && strlen(chunk) > 0
-          chunks = cons(chunk chunks)
-        )
-        (null(chunk)
-          done = t
-        )
-        (t
-          when(!isCallable('ipcIsAliveProcess) || !car(errset(ipcIsAliveProcess(cid)))
-            chunk = car(errset(ipcReadProcess(cid 0)))
-            when(stringp(chunk) && strlen(chunk) > 0
-              chunks = cons(chunk chunks)
-            )
-            done = t
-          )
-        )
+procedure(cnV2NativeClearTable(tbl)
+  when(tablep(tbl)
+    let((k)
+      foreach(k tbl->?
+        remove(k tbl)
       )
-      tries = tries + 1
     )
-    errset(ipcKillProcess(cid))
-    return(buildString(reverse(chunks) ""))
   )
 )
 
-; Dynamically discover best single-face CJK TTF/OTF PostScript names via fc-list
-; (strictly excluding .ttc collections where Virtuoso hardcodes face_index=0 -> JP,
-; and excluding PostScript names containing spaces).
-procedure(cnV2NativeDiscoverMapping(@optional (fcPath nil))
-  prog((cfg cmd out lines line parts fpath ps lowPath lowPs
-        bestReg bestRegScore bestBold bestBoldScore sc mapping)
-    when(boundp('cnV2NativeMappingOverride) && stringp(cnV2NativeMappingOverride) &&
-         strlen(cnV2NativeMappingOverride) > 0
-      return(cnV2NativeMappingOverride)
-    )
-    when(cnV2NativeDiscoveredMap != 'cnV2Unset
-      return(cnV2NativeDiscoveredMap)
-    )
-
-    cfg = if(stringp(fcPath) && isFile(fcPath) then fcPath else cnV2NativeEnsureFcConfig())
+; Scan fc-list under cfg (or active FONTCONFIG_FILE) and populate cnV2NativePathToPs.
+; Returns list(bestReg bestBold) fallback sans-serif PostScript names.
+procedure(cnV2NativeScanFcFonts(@optional (fcPath nil))
+  prog((cfg cmd out lines line parts fpath canonPath ps lowPath lowPs
+        bestReg bestRegScore bestBold bestBoldScore sc)
+    cfg = if(stringp(fcPath) && isFile(fcPath) then fcPath else car(errset(getShellEnvVar("FONTCONFIG_FILE"))))
     cmd = if(stringp(cfg) && isFile(cfg) then
-            sprintf(nil "FONTCONFIG_FILE='%s' fc-list -f '%%{file}\t%%{postscriptname}\n' :lang=zh-cn 2>/dev/null" cfg)
+            sprintf(nil "FONTCONFIG_FILE=%s fc-list -f '%%{file}\\t%%{postscriptname}\\n' :lang=zh-cn 2>/dev/null"
+              cnV2NativeShellQuote(cfg))
           else
-            "fc-list -f '%{file}\t%{postscriptname}\n' :lang=zh-cn 2>/dev/null"
+            "fc-list -f '%{file}\\t%{postscriptname}\\n' :lang=zh-cn 2>/dev/null"
           )
 
     out = cnV2NativeRunCmd(cmd)
+    cnV2NativeClearTable(cnV2NativePathToPs)
     bestReg = nil bestRegScore = -1
     bestBold = nil bestBoldScore = -1
 
@@ -1848,76 +2309,555 @@ procedure(cnV2NativeDiscoverMapping(@optional (fcPath nil))
       foreach(line lines
         parts = parseString(line "\t")
         when(length(parts) >= 2
-          fpath = car(parts)
-          ; postscriptname field looks like " Sarasa-UI-SC-Regular" (strip leading/trailing spaces)
-          ps = cadr(parts)
-          when(stringp(ps)
-            ; Trim leading/trailing spaces/tabs
-            while(strlen(ps) > 0 && member(substring(ps 1 1) list(" " "\t"))
-              ps = substring(ps 2 strlen(ps) - 1)
-            )
-            while(strlen(ps) > 0 && member(substring(ps strlen(ps) 1) list(" " "\t"))
-              ps = substring(ps 1 strlen(ps) - 1)
-            )
-          )
+          fpath = cnV2NativeTrimStr(car(parts))
+          ps = cnV2NativeTrimStr(cadr(parts))
           lowPath = lowerCase(fpath)
           lowPs = lowerCase(ps)
-          ; Must be single-face .ttf/.otf (NOT .ttc!), non-empty PS name, no spaces,
-          ; not DroidSansFallback (lacks ASCII!), not bitmap-only
-          when(stringp(ps) && strlen(ps) > 0 && !index(ps " ") &&
+          ; Single-face .ttf/.otf only (never .ttc!), non-empty space-free PS name, not DroidSansFallback
+          when(strlen(fpath) > 0 && strlen(ps) > 0 && !index(ps " ") &&
                !index(lowPath ".ttc") &&
                (index(lowPath ".ttf") || index(lowPath ".otf")) &&
-               !index(lowPs "droidsansfallback") &&
-               !index(lowPs "chillbitmap") &&
-               !index(lowPs "fusion-pixel")
-            ; Score Regular candidates
-            unless(index(lowPs "bold") || index(lowPs "italic") || index(lowPs "oblique") || index(lowPs "light") || index(lowPs "heavy")
-              sc = cond(
-                (ps == "Sarasa-UI-SC-Regular" 100)
-                (index(lowPs "sarasa") && index(lowPs "sc") && index(lowPs "regular") 95)
-                (index(lowPs "notosanscjksc") && index(lowPs "regular") 90)
-                (index(lowPs "notosanssc") && index(lowPs "regular") 88)
-                (index(lowPs "sourcehansanssc") && index(lowPs "regular") 85)
-                (index(lowPs "regular") 50)
-                (t 20)
+               !index(lowPs "droidsansfallback")
+            canonPath = cnV2NativeCanonPath(fpath)
+            cnV2NativePathToPs[fpath] = ps
+            cnV2NativePathToPs[canonPath] = ps
+
+            ; Score fallback Regular/Bold sans-serif candidates (exclude pixel fonts from default fallback)
+            when(!index(lowPs "chillbitmap") && !index(lowPs "fusion-pixel")
+              unless(index(lowPs "bold") || index(lowPs "italic") || index(lowPs "oblique") || index(lowPs "light") || index(lowPs "heavy")
+                sc = cond(
+                  (ps == "Sarasa-UI-SC-Regular" 100)
+                  (index(lowPs "sarasa") && index(lowPs "sc") && index(lowPs "regular") 95)
+                  (index(lowPs "notosanscjksc") && index(lowPs "regular") 90)
+                  (index(lowPs "notosanssc") && index(lowPs "regular") 88)
+                  (index(lowPs "sourcehansanssc") && index(lowPs "regular") 85)
+                  (index(lowPs "regular") 50)
+                  (t 20)
+                )
+                when(sc > bestRegScore
+                  bestReg = ps
+                  bestRegScore = sc
+                )
               )
-              when(sc > bestRegScore
-                bestReg = ps
-                bestRegScore = sc
-              )
-            )
-            ; Score Bold candidates
-            when(index(lowPs "bold") && !index(lowPs "italic") && !index(lowPs "oblique")
-              sc = cond(
-                (ps == "Sarasa-UI-SC-Bold" 100)
-                (index(lowPs "sarasa") && index(lowPs "sc") && index(lowPs "bold") && !index(lowPs "semibold") 95)
-                (index(lowPs "sarasa") && index(lowPs "sc") && index(lowPs "semibold") 85)
-                (index(lowPs "notosanscjksc") && index(lowPs "bold") 90)
-                (index(lowPs "notosanssc") && index(lowPs "bold") 88)
-                (index(lowPs "sourcehansanssc") && index(lowPs "bold") 85)
-                (t 40)
-              )
-              when(sc > bestBoldScore
-                bestBold = ps
-                bestBoldScore = sc
+              when(index(lowPs "bold") && !index(lowPs "italic") && !index(lowPs "oblique")
+                sc = cond(
+                  (ps == "Sarasa-UI-SC-Bold" 100)
+                  (index(lowPs "sarasa") && index(lowPs "sc") && index(lowPs "bold") && !index(lowPs "semibold") 95)
+                  (index(lowPs "sarasa") && index(lowPs "sc") && index(lowPs "semibold") 85)
+                  (index(lowPs "notosanscjksc") && index(lowPs "bold") 90)
+                  (index(lowPs "notosanssc") && index(lowPs "bold") 88)
+                  (index(lowPs "sourcehansanssc") && index(lowPs "bold") 85)
+                  (t 40)
+                )
+                when(sc > bestBoldScore
+                  bestBold = ps
+                  bestBoldScore = sc
+                )
               )
             )
           )
         )
       )
     )
+    return(list(bestReg bestBold))
+  )
+)
 
-    when(bestReg
-      unless(bestBold bestBold = bestReg)
-      mapping = sprintf(nil
-        "( stick , %s ) ( roman , %s ) ( gothic , %s ) ( fixed , %s )"
-        bestReg bestBold bestReg bestReg)
-      cnV2NativeDiscoveredMap = mapping
-      return(mapping)
+; Resolve canonical single-face path for a registered fontKey (unpacked .otf/.ttf for .ttc fonts)
+procedure(cnV2NativeEffectiveFontPath(fontKey)
+  let((up cfg p)
+    up = when(stringp(fontKey) cnV2NativeUnpackedMap[fontKey])
+    if(stringp(up) && isFile(up) then
+      up
+    else
+      cfg = when(stringp(fontKey) && boundp('cnV2Fonts) && tablep(cnV2Fonts) cnV2Fonts[fontKey])
+      p = when(dtpr(cfg) cfg->ttfPath)
+      if(stringp(p) && isFile(p) && !index(lowerCase(p) ".ttc") then p else nil)
+    )
+  )
+)
+
+; Query whether a single-face font file is ALREADY indexed in active Fontconfig
+; (required because Virtuoso's initialized FcConfig cannot add new dirs mid-session).
+procedure(cnV2NativeQueryPsInCurrentFc(ttfPath)
+  prog((canon cfg cmd out lines line parts fpath ps lowPath)
+    unless(stringp(ttfPath) && isFile(ttfPath) && !index(lowerCase(ttfPath) ".ttc")
+      return(nil)
+    )
+    canon = cnV2NativeCanonPath(ttfPath)
+    ps = or(cnV2NativePathToPs[ttfPath] cnV2NativePathToPs[canon])
+    when(stringp(ps) && strlen(ps) > 0
+      return(ps)
+    )
+    cfg = car(errset(getShellEnvVar("FONTCONFIG_FILE")))
+    cmd = if(stringp(cfg) && isFile(cfg) then
+            sprintf(nil "FONTCONFIG_FILE=%s fc-list -f '%%{file}\\t%%{postscriptname}\\n' 2>/dev/null"
+              cnV2NativeShellQuote(cfg))
+          else
+            "fc-list -f '%{file}\\t%{postscriptname}\\n' 2>/dev/null"
+          )
+    out = cnV2NativeRunCmd(cmd)
+    when(stringp(out) && strlen(out) > 0
+      lines = parseString(out "\r\n")
+      foreach(line lines
+        parts = parseString(line "\t")
+        when(length(parts) >= 2
+          fpath = cnV2NativeTrimStr(car(parts))
+          ps = cnV2NativeTrimStr(cadr(parts))
+          lowPath = lowerCase(fpath)
+          when(strlen(ps) > 0 && !index(ps " ") && !index(lowPath ".ttc") &&
+               (fpath == ttfPath || cnV2NativeCanonPath(fpath) == canon)
+            cnV2NativePathToPs[ttfPath] = ps
+            cnV2NativePathToPs[canon] = ps
+            return(ps)
+          )
+        )
+      )
+    )
+    return(nil)
+  )
+)
+
+; Resolve Fontconfig-verified PostScript name for a registered fontKey (nil if ineligible).
+procedure(cnV2NativePsForFontKey(fontKey @optional (queryFc nil))
+  let((srcPath ps)
+    srcPath = cnV2NativeEffectiveFontPath(fontKey)
+    when(stringp(srcPath)
+      ps = or(cnV2NativePathToPs[srcPath] cnV2NativePathToPs[cnV2NativeCanonPath(srcPath)])
+      when(null(ps) && queryFc
+        ps = cnV2NativeQueryPsInCurrentFc(srcPath)
+      )
+      when(stringp(ps) && strlen(ps) > 0 && !index(ps " ")
+        ps
+      )
+    )
+  )
+)
+
+procedure(cnV2NativeBuildMappingString()
+  let((parts slot ps)
+    parts = nil
+    foreach(slot cnV2NativeAllSlots
+      ps = cnV2NativeSlotToPs[slot]
+      when(stringp(ps) && strlen(ps) > 0
+        parts = cons(sprintf(nil "( %s , %s )" slot ps) parts)
+      )
+    )
+    when(dtpr(parts)
+      buildString(reverse(parts) " ")
+    )
+  )
+)
+
+; Discover single-face CJK fonts via Fontconfig (using variable-font-free config) and
+; deterministically assign all 8 OA font slots across registered fonts while leaving
+; unused slots free for dynamic runtime font registration.
+procedure(cnV2NativeDiscoverMapping(@optional (fcPath nil))
+  prog((scanRes bestReg bestBold preferredPairs pair fk targetSlot
+        ps fkeys slot freeSlot mapping)
+    when(stringp(cnV2NativeMappingOverride) && strlen(cnV2NativeMappingOverride) > 0
+      return(cnV2NativeMappingOverride)
+    )
+    when(stringp(cnV2NativeDiscoveredMap) && null(fcPath)
+      return(cnV2NativeDiscoveredMap)
     )
 
-    cnV2NativeDiscoveredMap = nil
-    return(nil)
+    scanRes = cnV2NativeScanFcFonts(fcPath)
+    bestReg = car(scanRes)
+    bestBold = cadr(scanRes)
+
+    cnV2NativeClearTable(cnV2NativeSlotMap)
+    cnV2NativeClearTable(cnV2NativeSlotToKey)
+    cnV2NativeClearTable(cnV2NativeSlotToPs)
+
+    ; 1. Deterministic preferred OA slot assignments for auto-discovered CJK fonts
+    preferredPairs = list(
+      list("sarasa-regular"  "stick")
+      list("sarasa-bold"     "roman")
+      list("noto-sc"         "gothic")
+      list("noto-serif-sc"   "fixed")
+      list("sarasa-semibold" "euroStyle")
+      list("chill-bitmap"    "milSpec")
+    )
+    foreach(pair preferredPairs
+      fk = car(pair)
+      targetSlot = cadr(pair)
+      ps = cnV2NativePsForFontKey(fk nil)
+      when(stringp(ps)
+        cnV2NativeSlotMap[fk] = targetSlot
+        cnV2NativeSlotToKey[targetSlot] = fk
+        cnV2NativeSlotToPs[targetSlot] = ps
+        when(isCallable('cnV2SetFontPsName)
+          cnV2SetFontPsName(fk ps)
+        )
+      )
+    )
+
+    ; 2. Guarantee stick / roman defaults when machine lacks Sarasa (e.g. Noto-only systems)
+    when(null(cnV2NativeSlotToPs["stick"]) && stringp(bestReg)
+      cnV2NativeSlotToPs["stick"] = bestReg
+      when(null(cnV2NativeSlotMap["sarasa-regular"])
+        cnV2NativeSlotMap["sarasa-regular"] = "stick"
+        cnV2NativeSlotToKey["stick"] = "sarasa-regular"
+      )
+    )
+    when(null(cnV2NativeSlotToPs["roman"]) && stringp(or(bestBold bestReg cnV2NativeSlotToPs["stick"]))
+      cnV2NativeSlotToPs["roman"] = or(bestBold bestReg cnV2NativeSlotToPs["stick"])
+      when(null(cnV2NativeSlotMap["sarasa-bold"]) && stringp(bestBold)
+        cnV2NativeSlotMap["sarasa-bold"] = "roman"
+        cnV2NativeSlotToKey["roman"] = "sarasa-bold"
+      )
+    )
+
+    ; 3. Assign any other registered single-face CJK fonts into remaining free OA slots
+    fkeys = if(isCallable('cnV2ListFonts) then car(errset(cnV2ListFonts())) else nil)
+    foreach(fk fkeys
+      when(null(cnV2NativeSlotMap[fk])
+        ps = cnV2NativePsForFontKey(fk nil)
+        when(stringp(ps)
+          ; Reuse existing slot if identical PS name already mapped, else claim next free slot
+          freeSlot = nil
+          foreach(slot cnV2NativeAllSlots
+            when(null(freeSlot) && cnV2NativeSlotToPs[slot] == ps
+              freeSlot = slot
+            )
+          )
+          unless(freeSlot
+            foreach(slot cnV2NativeAllSlots
+              when(null(freeSlot) && null(cnV2NativeSlotToPs[slot])
+                freeSlot = slot
+              )
+            )
+          )
+          when(freeSlot
+            cnV2NativeSlotMap[fk] = freeSlot
+            unless(cnV2NativeSlotToKey[freeSlot]
+              cnV2NativeSlotToKey[freeSlot] = fk
+            )
+            cnV2NativeSlotToPs[freeSlot] = ps
+            when(isCallable('cnV2SetFontPsName)
+              cnV2SetFontPsName(fk ps)
+            )
+          )
+        )
+      )
+    )
+
+    mapping = cnV2NativeBuildMappingString()
+    if(stringp(mapping) && strlen(mapping) > 0 then
+      cnV2NativeDiscoveredMap = mapping
+      return(mapping)
+    else
+      cnV2NativeDiscoveredMap = nil
+      return(nil)
+    )
+  )
+)
+
+; Sync cnV2NativeSlotToPs / cnV2NativeSlotToKey / cnV2NativeSlotMap from active mapping
+procedure(cnV2NativeSyncSlotMapFromCurrentMapping()
+  prog((curMap pairs p slot ps fkeys fk fontPs matchSlot)
+    unless(cnV2NativeSupportedP()
+      return(nil)
+    )
+    curMap = car(errset(envGetVal("graphic" "fontsOverrideMapping")))
+    unless(stringp(curMap) && strlen(curMap) > 0
+      return(nil)
+    )
+    pairs = cnV2NativeParseMapping(curMap)
+    unless(dtpr(pairs)
+      return(nil)
+    )
+    cnV2NativeClearTable(cnV2NativeSlotToPs)
+    cnV2NativeClearTable(cnV2NativeSlotToKey)
+    foreach(p pairs
+      slot = car(p)
+      ps = cadr(p)
+      when(stringp(slot) && stringp(ps) && !cnV2NativeIsBuiltinFont(ps)
+        cnV2NativeSlotToPs[slot] = ps
+      )
+    )
+    when(null(cnV2NativePathToPs->?)
+      cnV2NativeScanFcFonts()
+    )
+    cnV2NativeClearTable(cnV2NativeSlotMap)
+    fkeys = if(isCallable('cnV2ListFonts) then car(errset(cnV2ListFonts())) else nil)
+    foreach(fk fkeys
+      fontPs = cnV2NativePsForFontKey(fk nil)
+      when(stringp(fontPs)
+        matchSlot = nil
+        foreach(slot cnV2NativeAllSlots
+          when(null(matchSlot) && cnV2NativeSlotToPs[slot] == fontPs
+            matchSlot = slot
+          )
+        )
+        when(matchSlot
+          cnV2NativeSlotMap[fk] = matchSlot
+          unless(cnV2NativeSlotToKey[matchSlot]
+            cnV2NativeSlotToKey[matchSlot] = fk
+          )
+        )
+      )
+    )
+    ; Ensure default sarasa-regular / sarasa-bold work even with custom user external mapping
+    when(null(cnV2NativeSlotMap["sarasa-regular"]) && stringp(cnV2NativeSlotToPs["stick"])
+      cnV2NativeSlotMap["sarasa-regular"] = "stick"
+      unless(cnV2NativeSlotToKey["stick"] cnV2NativeSlotToKey["stick"] = "sarasa-regular")
+    )
+    when(null(cnV2NativeSlotMap["sarasa-bold"]) && stringp(cnV2NativeSlotToPs["roman"])
+      cnV2NativeSlotMap["sarasa-bold"] = "roman"
+      unless(cnV2NativeSlotToKey["roman"] cnV2NativeSlotToKey["roman"] = "sarasa-bold")
+    )
+    return(t)
+  )
+)
+
+procedure(cnV2NativeOnFontRegistered(fontKey)
+  when(stringp(fontKey) && tablep(cnV2NativeSlotMap)
+    remove(fontKey cnV2NativeSlotMap)
+  )
+  when(stringp(fontKey) && tablep(cnV2NativeUnpackedMap)
+    remove(fontKey cnV2NativeUnpackedMap)
+  )
+  t
+)
+
+; Attempt to claim a free OA slot dynamically for a newly registered single-face Fontconfig font.
+; Returns claimed OA slot string on success, or nil (marking 'cnV2HybridOverlay for Vector fallback).
+procedure(cnV2NativeClaimDynamicSlot(fontKey)
+  prog((ps slot freeSlot newMap)
+    unless(stringp(fontKey) && cnV2NativeIsReady()
+      return(nil)
+    )
+    ps = cnV2NativePsForFontKey(fontKey t)
+    unless(stringp(ps) && !member(ps cnV2NativePoisonedFonts)
+      cnV2NativeSlotMap[fontKey] = 'cnV2HybridOverlay
+      return(nil)
+    )
+
+    ; Reuse existing slot if identical PS name is already mapped
+    foreach(slot cnV2NativeAllSlots
+      when(cnV2NativeSlotToPs[slot] == ps
+        cnV2NativeSlotMap[fontKey] = slot
+        unless(cnV2NativeSlotToKey[slot] cnV2NativeSlotToKey[slot] = fontKey)
+        when(isCallable('cnV2SetFontPsName) cnV2SetFontPsName(fontKey ps))
+        return(slot)
+      )
+    )
+
+    ; Claim next free OA slot
+    freeSlot = nil
+    foreach(slot cnV2NativeAllSlots
+      when(null(freeSlot) && null(cnV2NativeSlotToPs[slot])
+        freeSlot = slot
+      )
+    )
+    unless(freeSlot
+      cnV2NativeSlotMap[fontKey] = 'cnV2HybridOverlay
+      return(nil)
+    )
+
+    cnV2NativeSlotMap[fontKey] = freeSlot
+    cnV2NativeSlotToKey[freeSlot] = fontKey
+    cnV2NativeSlotToPs[freeSlot] = ps
+    when(isCallable('cnV2SetFontPsName) cnV2SetFontPsName(fontKey ps))
+
+    newMap = cnV2NativeBuildMappingString()
+    when(stringp(newMap) && strlen(newMap) > 0
+      errset(envSetVal("graphic" "fontsOverrideMapping" 'string newMap))
+      cnV2NativeDiscoveredMap = newMap
+      cnV2NativeInvalidateCache()
+    )
+    return(freeSlot)
+  )
+)
+
+; Resolve the OA font slot ("stick", "roman", "gothic", "fixed", "euroStyle", "milSpec",
+; "script", "swedish") for a note's (fontKey, style) in IC25.1+ Native TrueType mode.
+; Returns nil when the font is NOT mapped in Native mode -> triggers seamless per-note
+; Vector Overlay hybrid fallback!
+procedure(cnV2NativeFontSlotForKey(fontKey @optional (style "stroke"))
+  prog((fk st boldSlot slot)
+    unless(cnV2NativeIsReady()
+      return(nil)
+    )
+    when(null(cnV2NativeSlotToPs->?)
+      cnV2NativeSyncSlotMapFromCurrentMapping()
+    )
+    fk = if(stringp(fontKey) && strlen(fontKey) > 0 then fontKey else "sarasa-regular")
+    st = if(isCallable('cnV2NormalizeStyle) then
+           cnV2NormalizeStyle(style)
+         else
+           if(style == "solid" then "solid" else "stroke")
+         )
+
+    ; Preserve intuitive Solid=Bold convenience when using default sarasa-regular
+    when(fk == "sarasa-regular" && st == "solid"
+      boldSlot = cnV2NativeSlotMap["sarasa-bold"]
+      when(stringp(boldSlot)
+        return(boldSlot)
+      )
+      when(stringp(cnV2NativeSlotToPs["roman"])
+        return("roman")
+      )
+    )
+
+    slot = cnV2NativeSlotMap[fk]
+    when(stringp(slot)
+      return(slot)
+    )
+    when(slot == 'cnV2HybridOverlay
+      return(nil)
+    )
+
+    return(cnV2NativeClaimDynamicSlot(fk))
+  )
+)
+
+; Return ordered list of all 8 OA slots: list(list(oaSlot fontKey psName) ...)
+procedure(cnV2NativeGetSlotAssignments()
+  let((out slot fk ps)
+    when(cnV2NativeIsReady() && null(cnV2NativeSlotToPs->?)
+      cnV2NativeSyncSlotMapFromCurrentMapping()
+    )
+    out = nil
+    foreach(slot cnV2NativeAllSlots
+      ps = cnV2NativeSlotToPs[slot]
+      fk = cnV2NativeSlotToKey[slot]
+      unless(stringp(ps) && strlen(ps) > 0 ps = nil)
+      unless(stringp(fk) && strlen(fk) > 0 fk = nil)
+      out = cons(list(slot fk ps) out)
+    )
+    reverse(out)
+  )
+)
+
+; Return list of registered fontKeys eligible for graphic.fontsOverrideMapping
+; (verified Fontconfig-resolvable single-face PostScript name).
+procedure(cnV2NativeEligibleFonts()
+  let((fkeys out fk ps)
+    when(null(cnV2NativePathToPs->?)
+      cnV2NativeScanFcFonts()
+    )
+    fkeys = if(isCallable('cnV2ListFonts) then car(errset(cnV2ListFonts())) else nil)
+    out = nil
+    foreach(fk fkeys
+      ps = cnV2NativePsForFontKey(fk t)
+      when(stringp(ps) && !member(ps cnV2NativePoisonedFonts)
+        out = cons(fk out)
+      )
+    )
+    reverse(out)
+  )
+)
+
+; Apply user-selected 8-slot assignment alist: '(("stick" "sarasa-regular") ("roman" "sarasa-bold") ...)
+; nil / "" / "(none)" unassigns a slot. Updates graphic.fontsOverrideMapping live and redraws all open schematics!
+procedure(cnV2NativeAssignSlots(slotAlist)
+  prog((newKeyBySlot newPsBySlot entry slot fk ps mappingStr)
+    unless(cnV2NativeSupportedP()
+      return(nil)
+    )
+    when(null(cnV2NativePathToPs->?)
+      cnV2NativeScanFcFonts()
+    )
+    newKeyBySlot = makeTable('cnV2NewSlotKey nil)
+    newPsBySlot = makeTable('cnV2NewSlotPs nil)
+
+    foreach(entry slotAlist
+      when(dtpr(entry) && stringp(car(entry)) && member(car(entry) cnV2NativeAllSlots)
+        slot = car(entry)
+        fk = if(dtpr(cdr(entry)) then cadr(entry) else nil)
+        when(stringp(fk) && strlen(fk) > 0 && fk != "(none)"
+          ps = cnV2NativePsForFontKey(fk t)
+          when(stringp(ps) && !member(ps cnV2NativePoisonedFonts)
+            newKeyBySlot[slot] = fk
+            newPsBySlot[slot] = ps
+            when(isCallable('cnV2SetFontPsName) cnV2SetFontPsName(fk ps))
+          )
+        )
+      )
+    )
+
+    cnV2NativeClearTable(cnV2NativeSlotMap)
+    cnV2NativeClearTable(cnV2NativeSlotToKey)
+    cnV2NativeClearTable(cnV2NativeSlotToPs)
+
+    foreach(slot cnV2NativeAllSlots
+      fk = newKeyBySlot[slot]
+      ps = newPsBySlot[slot]
+      when(stringp(fk) && stringp(ps)
+        cnV2NativeSlotToKey[slot] = fk
+        cnV2NativeSlotToPs[slot] = ps
+        ; Preserve first assigned slot for each fontKey in canonical slot order
+        unless(stringp(cnV2NativeSlotMap[fk])
+          cnV2NativeSlotMap[fk] = slot
+        )
+      )
+    )
+
+    mappingStr = cnV2NativeBuildMappingString()
+    if(stringp(mappingStr) && strlen(mappingStr) > 0 then
+      cnV2NativeDiscoveredMap = mappingStr
+      cnV2NativeApply(mappingStr)
+    else
+      ; All 8 slots cleared -> empty mapping (falls back safely to Vector Overlay)
+      cnV2NativeDiscoveredMap = nil
+      errset(envSetVal("graphic" "fontsOverrideMapping" 'string ""))
+      cnV2NativeInvalidateCache()
+    )
+
+    when(isCallable('cnV2RefreshAllOpenWindows)
+      errset(cnV2RefreshAllOpenWindows(t))
+    )
+    return(mappingStr)
+  )
+)
+
+; Return concise display badge for a fontKey in UI dropdowns:
+; "[Native: stick]" when mapped & Native TrueType mode active, else "[Vector Overlay]".
+procedure(cnV2NativeFontBadge(fontKey)
+  let((eff slot)
+    eff = if(isCallable('cnV2ResolveEngine) then car(errset(cnV2ResolveEngine())) else nil)
+    if(eff == 'native && cnV2NativeIsReady() then
+      when(null(cnV2NativeSlotToPs->?)
+        cnV2NativeSyncSlotMapFromCurrentMapping()
+      )
+      slot = when(stringp(fontKey) cnV2NativeSlotMap[fontKey])
+      if(stringp(slot) then
+        sprintf(nil "[Native: %s]" slot)
+      else
+        "[Vector Overlay]"
+      )
+    else
+      "[Vector Overlay]"
+    )
+  )
+)
+
+procedure(cnV2NativeSlotSummary()
+  let((parts slot fk ps)
+    when(cnV2NativeIsReady()
+      when(null(cnV2NativeSlotToPs->?)
+        cnV2NativeSyncSlotMapFromCurrentMapping()
+      )
+      parts = nil
+      foreach(slot cnV2NativeAllSlots
+        fk = cnV2NativeSlotToKey[slot]
+        ps = cnV2NativeSlotToPs[slot]
+        cond(
+          (stringp(fk) && stringp(ps)
+            parts = cons(sprintf(nil "%s=%s(%s)" slot fk ps) parts)
+          )
+          (stringp(ps)
+            parts = cons(sprintf(nil "%s=%s" slot ps) parts)
+          )
+        )
+      )
+      when(dtpr(parts)
+        buildString(reverse(parts) ", ")
+      )
+    )
   )
 )
 
@@ -1968,6 +2908,9 @@ procedure(cnV2NativeRestore()
       )
       errset(envSetVal("graphic" "fontsOverrideEnable" 'boolean (cnV2NativePrevEnable != nil)))
       cnV2NativeSnapshotTaken = nil
+      cnV2NativeClearTable(cnV2NativeSlotMap)
+      cnV2NativeClearTable(cnV2NativeSlotToKey)
+      cnV2NativeClearTable(cnV2NativeSlotToPs)
       cnV2NativeInvalidateCache()
       cnV2NativeRedrawOpenWindows()
       t
@@ -2086,6 +3029,7 @@ procedure(cnV2NativeAutoInit()
     curEn = car(errset(envGetVal("graphic" "fontsOverrideEnable")))
     curMap = car(errset(envGetVal("graphic" "fontsOverrideMapping")))
     when(curEn && cnV2NativeCurrentFcSafeP() && stringp(curMap) && cnV2NativeCustomFontsInMapping(curMap)
+      cnV2NativeSyncSlotMapFromCurrentMapping()
       cnV2NativeInvalidateCache()
       cnV2ApplyMaxLabelSize()
       return(t)
@@ -2438,8 +3382,8 @@ procedure(cnV2ParseMetaAlist(metaAlist)
 ;; 3. External Font Registry
 ;; ----------------------------------------------------------------------------
 
-procedure(cnV2RegisterFont(fontKey ttfPath @key (ttcIndex 0) (strokeCache nil) (solidCache nil))
-  prog((idx sCache fCache entry kStroke kSolid)
+procedure(cnV2RegisterFont(fontKey ttfPath @key (ttcIndex 0) (strokeCache nil) (solidCache nil) (psName nil))
+  prog((idx sCache fCache psStr entry kStroke kSolid)
     unless(stringp(fontKey) && strlen(fontKey) > 0
       warn("cnV2RegisterFont: fontKey must be a non-empty string: %L\n" fontKey)
       return(nil)
@@ -2459,6 +3403,7 @@ procedure(cnV2RegisterFont(fontKey ttfPath @key (ttcIndex 0) (strokeCache nil) (
              else
                sprintf(nil "%s/%s_solid.vdat" cnV2GetCacheDir() fontKey)
              )
+    psStr = if(stringp(psName) && strlen(psName) > 0 then psName else nil)
 
     entry = list(nil
       'fontKey fontKey
@@ -2466,6 +3411,7 @@ procedure(cnV2RegisterFont(fontKey ttfPath @key (ttcIndex 0) (strokeCache nil) (
       'ttcIndex idx
       'strokeCache sCache
       'solidCache fCache
+      'psName psStr
     )
     cnV2Fonts[fontKey] = entry
     unless(member(fontKey cnV2FontOrder)
@@ -2482,7 +3428,21 @@ procedure(cnV2RegisterFont(fontKey ttfPath @key (ttcIndex 0) (strokeCache nil) (
     remove(kStroke cnV2CacheLoaded)
     remove(kSolid cnV2CacheLoaded)
 
+    when(isCallable('cnV2NativeOnFontRegistered)
+      errset(cnV2NativeOnFontRegistered(fontKey))
+    )
+
     return(entry)
+  )
+)
+
+procedure(cnV2SetFontPsName(fontKey psName)
+  let((cfg)
+    cfg = when(stringp(fontKey) cnV2Fonts[fontKey])
+    when(dtpr(cfg) && stringp(psName) && strlen(psName) > 0
+      putprop(cfg psName 'psName)
+      psName
+    )
   )
 )
 
@@ -2583,7 +3543,7 @@ procedure(cnV2DiscoverFallbackCjkFont()
 )
 
 procedure(cnV2InitDefaultFonts()
-  let((cacheDir regTtf regIdx boldTtf boldIdx notoTtf fallbackInfo
+  let((cacheDir regTtf regIdx boldTtf boldIdx semiTtf notoTtf serifTtf chillTtf fallbackInfo
        regStroke regSolid boldStroke boldSolid)
     cacheDir = cnV2GetCacheDir()
     regStroke = strcat(cacheDir "/sarasa-regular_stroke.vdat")
@@ -2630,12 +3590,48 @@ procedure(cnV2InitDefaultFonts()
       )
     )
 
-    ; Also expose system Noto Sans CJK SC when installed and distinct from sarasa-regular
-    notoTtf = cnV2FindFontFile(list("NotoSansCJK-Regular.ttc" "NotoSansCJKsc-Regular.otf"))
-    when(notoTtf && notoTtf != regTtf && null(cnV2Fonts["noto-sc"])
+    ; Sarasa SemiBold (distinct medium-heavy weight when installed)
+    semiTtf = cnV2FindFontFile(list("SarasaUiSC-SemiBold.ttf" "SarasaGothicSC-SemiBold.ttf" "sarasa-ui-sc-semibold.ttf"))
+    when(semiTtf && isFile(semiTtf) && semiTtf != regTtf && semiTtf != boldTtf && null(cnV2Fonts["sarasa-semibold"])
+      cnV2RegisterFont("sarasa-semibold" semiTtf ?ttcIndex 0)
+    )
+
+    ; System Noto Sans CJK SC (backward-compatible key "noto-sc")
+    notoTtf = cnV2FindFontFile(list("NotoSansCJK-Regular.ttc" "NotoSansCJKsc-Regular.otf" "NotoSansSC-Regular.otf"))
+    unless(notoTtf
+      let((cand)
+        cand = cnV2FcMatchPath("Noto Sans CJK SC:style=Regular")
+        when(stringp(cand) && isFile(cand) && index(lowerCase(cand) "notosans")
+          notoTtf = cand
+        )
+      )
+    )
+    when(notoTtf && isFile(notoTtf) && notoTtf != regTtf && null(cnV2Fonts["noto-sc"])
       cnV2RegisterFont("noto-sc" notoTtf
         ?ttcIndex (if index(lowerCase(notoTtf) ".ttc") then 2 else 0)
       )
+    )
+
+    ; System Noto Serif CJK SC (distinct Songti/Serif style!)
+    serifTtf = cnV2FindFontFile(list("NotoSerifCJK-Regular.ttc" "NotoSerifCJKsc-Regular.otf" "NotoSerifSC-Regular.otf"))
+    unless(serifTtf
+      let((cand)
+        cand = cnV2FcMatchPath("Noto Serif CJK SC:style=Regular")
+        when(stringp(cand) && isFile(cand) && index(lowerCase(cand) "notoserif")
+          serifTtf = cand
+        )
+      )
+    )
+    when(serifTtf && isFile(serifTtf) && null(cnV2Fonts["noto-serif-sc"])
+      cnV2RegisterFont("noto-serif-sc" serifTtf
+        ?ttcIndex (if index(lowerCase(serifTtf) ".ttc") then 2 else 0)
+      )
+    )
+
+    ; Optional ChillBitmap pixel CJK font when installed
+    chillTtf = cnV2FindFontFile(list("ChillBitmap_16px.ttf" "ChillBitmap_7px.ttf"))
+    when(chillTtf && isFile(chillTtf) && null(cnV2Fonts["chill-bitmap"])
+      cnV2RegisterFont("chill-bitmap" chillTtf ?ttcIndex 0)
     )
 
     cnV2ListFonts()
@@ -2680,6 +3676,7 @@ procedure(cnV2GetFontInfo(fontKey)
         'ttfPath cfg->ttfPath
         'ttfExists (if stringp(cfg->ttfPath) && isFile(cfg->ttfPath) then t else nil)
         'ttcIndex cfg->ttcIndex
+        'psName cfg->psName
         'strokeCache sPath
         'solidCache fPath
         'strokeCacheExists (if stringp(sPath) && isFile(sPath) then t else nil)
@@ -3804,13 +4801,29 @@ procedure(cnV2IsV2LabelSafe(obj)
 
 ;; Compute tight DBU-snapped padded bounding box ((minX minY) (maxX maxY)) for a note
 ;; using exact cnV2LayoutNote geometry + padding max(0.20*height, 2.0/dbu).
-procedure(cnV2MeasureNativeLabelBBox(target props)
+procedure(cnV2ResolveNativeSlot(fontKey style)
+  if(isCallable('cnV2NativeFontSlotForKey) then
+    car(errset(cnV2NativeFontSlotForKey(fontKey style)))
+  else
+    if(cnV2NormalizeStyle(style) == "solid" then "roman" else "stick")
+  )
+)
+
+procedure(cnV2MeasureNativeLabelBBox(target props @optional (oaSlot nil))
   prog((cv oldTxt oldFont oldH oldOver oldXy oldJust oldOrient oaFont bb p0 p1 w h)
     unless(target && dtpr(props) && stringp(props->text) && strlen(props->text) > 0
       return(nil)
     )
     cv = car(errset(target~>cellView))
     when(cv && car(errset(cv~>mode)) == "r"
+      return(nil)
+    )
+    oaFont = if(stringp(oaSlot) && strlen(oaSlot) > 0 then
+               oaSlot
+             else
+               cnV2ResolveNativeSlot(props->font props->style)
+             )
+    unless(stringp(oaFont) && strlen(oaFont) > 0
       return(nil)
     )
     oldTxt = car(errset(target~>theLabel))
@@ -3820,7 +4833,6 @@ procedure(cnV2MeasureNativeLabelBBox(target props)
     oldXy = car(errset(target~>xy))
     oldJust = car(errset(target~>justify))
     oldOrient = car(errset(target~>orient))
-    oaFont = if(cnV2NormalizeStyle(props->style) == "solid" then "roman" else "stick")
     when(dtpr(props->xy) errset(target~>xy = props->xy))
     when(stringp(props->justify) errset(target~>justify = cnV2NormalizeJustify(props->justify)))
     when(stringp(props->orient) errset(target~>orient = cnV2NormalizeOrient(props->orient)))
@@ -3853,7 +4865,7 @@ procedure(cnV2MeasureNativeLabelBBox(target props)
 )
 
 procedure(cnV2ComputeNoteBBox(cv lbl @optional (allowIpc t))
-  prog((target props dbu height fontKey style cps layout wb p0 p1 pad x0 y0 x1 y1 ox oy eff)
+  prog((target props dbu height fontKey style cps layout wb p0 p1 pad x0 y0 x1 y1 ox oy eff oaSlot)
     target = if(isCallable('cnV2ResolveNoteLabel) then cnV2ResolveNoteLabel(lbl) else lbl)
     unless(target
       return(nil)
@@ -3870,9 +4882,13 @@ procedure(cnV2ComputeNoteBBox(cv lbl @optional (allowIpc t))
 
     eff = if(isCallable('cnV2ResolveEngine) then cnV2ResolveEngine(cnV2RenderEngine) else 'overlay)
     wb = nil
-    ; On IC25.1+ Native TrueType mode, measure exact FreeType bbox directly in 0.05ms (zero Python IPC!)
+    ; On IC25.1+ Native TrueType mode, measure exact per-font FreeType bbox directly in ~0.05ms
+    ; when the note's font resolves to a mapped OA slot (else fall back to vector bbox for hybrid fonts!).
     when(eff == 'native
-      wb = cnV2MeasureNativeLabelBBox(target props)
+      oaSlot = cnV2ResolveNativeSlot(props->font props->style)
+      when(stringp(oaSlot)
+        wb = cnV2MeasureNativeLabelBBox(target props oaSlot)
+      )
     )
     unless(dtpr(wb)
       when(null(cnV2ListFonts())
@@ -4011,11 +5027,11 @@ procedure(cnV2EmitPrimitives(hs style isSolidPkt dbu prims)
 ;   - Pre-IC25.1 Vector Overlay: geAddHilightPath (stroke) / geAddHilightPolygon (solid)
 ; Works identically on both editable ("a") and read-only ("r") schematics with ZERO DB mutation!
 procedure(cnV2RenderCellView(cv @optional (allowIpc t))
-  prog((dbu effEngine notes s props fontKey style color cps
+  prog((dbu effEngine notes overlayNotes s props fontKey style color cps
         batchTable bkey entry batchMeta
         hsByKey hsList bboxes rendered
         resLpp lpp isSolidPkt hsKey hs layout wb prims
-        oaFont normJust normOrient hVal boxRect isLegacyNative)
+        oaSlot normJust normOrient hVal boxRect isLegacyNative)
     unless(cv && isCallable('dbobjectp) && dbobjectp(cv)
       return(0)
     )
@@ -4063,35 +5079,117 @@ procedure(cnV2RenderCellView(cv @optional (allowIpc t))
     hsList = nil
     bboxes = nil
     rendered = 0
+    overlayNotes = nil
 
     ;; ------------------------------------------------------------------------
     ;; PATH A: IC25.1+ Native Anti-Aliased TrueType via geAddHilightLabel
-    ;;         (zero Python IPC, zero DB mutation, colored per-note, RO-safe!)
+    ;;         (multi-slot per-font OA mapping, zero DB mutation, RO-safe;
+    ;;          any unmapped custom .ttf seamlessly queues for per-note hybrid
+    ;;          Vector Overlay below!)
     ;; ------------------------------------------------------------------------
-    when(effEngine == 'native && isCallable('geAddHilightLabel)
+    if(effEngine == 'native && isCallable('geAddHilightLabel) then
       foreach(entry notes
         s = car(entry)
         props = cadr(entry)
         boxRect = when(isCallable('cnV2ResolveNoteBoxRect) cnV2ResolveNoteBoxRect(s))
         isLegacyNative = and(null(boxRect) props->backend == "native" car(errset(s~>lpp)) == list("text" "drawing"))
         if(isLegacyNative then
-          ; Older standalone OA native label on text/drawing already renders natively — no duplicate!
+          ; Older standalone OA native label on text/drawing already renders natively.
           wb = car(errset(s~>bBox))
           when(dtpr(wb)
             bboxes = cons(list(s wb) bboxes)
           )
         else
-          when(stringp(props->text) && strlen(props->text) > 0 && dtpr(props->xy)
-            style = cnV2NormalizeStyle(props->style)
-            color = cnV2NormalizeColor(props->color)
-            oaFont = if(style == "solid" then "roman" else "stick")
-            normJust = cnV2NormalizeJustify(props->justify)
-            normOrient = cnV2NormalizeOrient(props->orient)
-            hVal = if(numberp(props->height) && props->height > 0 then float(props->height) else 0.1)
+          oaSlot = cnV2ResolveNativeSlot(props->font props->style)
+          if(stringp(oaSlot) && strlen(oaSlot) > 0 then
+            when(stringp(props->text) && strlen(props->text) > 0 && dtpr(props->xy)
+              color = cnV2NormalizeColor(props->color)
+              normJust = cnV2NormalizeJustify(props->justify)
+              normOrient = cnV2NormalizeOrient(props->orient)
+              hVal = if(numberp(props->height) && props->height > 0 then float(props->height) else 0.1)
 
-            ; Always use outline/stroke color LPP for crisp text labels (white=hilite/drawing, yellow=device/annotate, etc.)
-            resLpp = cnV2ResolveColorLpp(cv "stroke" color)
+              ; Use outline/hilite color LPP for crisp text labels (white=hilite/drawing, yellow=device/annotate, etc.)
+              resLpp = cnV2ResolveColorLpp(cv "stroke" color)
+              lpp = car(resLpp)
+              hsKey = sprintf(nil "%s:%s" car(lpp) cadr(lpp))
+              hs = hsByKey[hsKey]
+              unless(hs
+                hs = car(errset(geCreateHilightSet(cv lpp nil)))
+                when(hs
+                  hs~>enable = t
+                  hsByKey[hsKey] = hs
+                  hsList = cons(hs hsList)
+                )
+              )
+              when(hs
+                ; Exact 9-arg signature: 8th g_draftingP=nil (all orientations), 9th g_overBar=nil (literal '_')
+                errset(geAddHilightLabel(hs props->xy props->text normJust normOrient oaSlot hVal nil nil))
+                wb = if(boxRect then car(errset(boxRect~>bBox)) else car(errset(s~>bBox)))
+                when(dtpr(wb)
+                  bboxes = cons(list(s wb) bboxes)
+                )
+                rendered = rendered + 1
+              )
+            )
+          else
+            ; Unmapped custom .ttf -> seamless per-note Vector Overlay hybrid fallback!
+            overlayNotes = cons(entry overlayNotes)
+          )
+        )
+      )
+      overlayNotes = reverse(overlayNotes)
+    else
+      overlayNotes = notes
+    )
+
+    ;; ------------------------------------------------------------------------
+    ;; PATH B: Pre-IC25.1 External TTF Vector Overlay (or per-note hybrid fallback)
+    ;; ------------------------------------------------------------------------
+    when(dtpr(overlayNotes)
+      when(null(cnV2ListFonts())
+        cnV2InitDefaultFonts()
+      )
+      dbu = car(errset(cv~>DBUPerUU))
+      unless(numberp(dbu) && dbu > 0 dbu = 160.0)
+
+      ; Pass A: batch all codepoints across overlayNotes per (fontKey, style)
+      batchTable = makeTable('cnV2BatchCps nil)
+      batchMeta = makeTable('cnV2BatchMeta nil)
+      foreach(entry overlayNotes
+        props = cadr(entry)
+        fontKey = cnV2ResolveRegisteredFont(props->font)
+        style = cnV2NormalizeStyle(props->style)
+        cps = cnV2DecodeUtf8Safe(props->text)
+        bkey = sprintf(nil "%s|%s" fontKey style)
+        batchMeta[bkey] = list(fontKey style)
+        foreach(cp cps
+          unless(cp == 10 || cp == 13 || cp == 32 || cp == 9
+            batchTable[bkey] = cons(cp batchTable[bkey])
+          )
+        )
+      )
+      foreach(bkey batchTable->?
+        when(dtpr(batchTable[bkey]) && dtpr(batchMeta[bkey])
+          cnV2FetchGlyphs(car(batchMeta[bkey]) cadr(batchMeta[bkey]) batchTable[bkey] allowIpc)
+        )
+      )
+
+      ; Pass B: layout & emit hilight primitives per note, reusing hilight sets by color/style LPP
+      foreach(entry overlayNotes
+        s = car(entry)
+        props = cadr(entry)
+        fontKey = cnV2ResolveRegisteredFont(props->font)
+        style = cnV2NormalizeStyle(props->style)
+        color = cnV2NormalizeColor(props->color)
+        cps = cnV2DecodeUtf8Safe(props->text)
+        when(dtpr(cps) && dtpr(props->xy)
+          layout = cnV2LayoutNote(fontKey style cps props->xy props->height props->justify props->orient props->lineSpacing dbu)
+          when(dtpr(layout)
+            wb = car(layout)
+            prims = cadr(layout)
+            resLpp = cnV2ResolveColorLpp(cv style color)
             lpp = car(resLpp)
+            isSolidPkt = cadr(resLpp)
             hsKey = sprintf(nil "%s:%s" car(lpp) cadr(lpp))
             hs = hsByKey[hsKey]
             unless(hs
@@ -4103,9 +5201,7 @@ procedure(cnV2RenderCellView(cv @optional (allowIpc t))
               )
             )
             when(hs
-              ; Exact 9-arg signature: 8th g_draftingP=nil (all orientations), 9th g_overBar=nil (literal '_')
-              errset(geAddHilightLabel(hs props->xy props->text normJust normOrient oaFont hVal nil nil))
-              wb = if(boxRect then car(errset(boxRect~>bBox)) else car(errset(s~>bBox)))
+              cnV2EmitPrimitives(hs style isSolidPkt dbu prims)
               when(dtpr(wb)
                 bboxes = cons(list(s wb) bboxes)
               )
@@ -4114,84 +5210,158 @@ procedure(cnV2RenderCellView(cv @optional (allowIpc t))
           )
         )
       )
-      cnV2HilightSets[cv] = reverse(hsList)
-      cnV2BBoxTable[cv] = reverse(bboxes)
-      return(rendered)
-    )
-
-    ;; ------------------------------------------------------------------------
-    ;; PATH B: Pre-IC25.1 External TTF Vector Overlay (geAddHilightPath/Polygon)
-    ;; ------------------------------------------------------------------------
-    when(null(cnV2ListFonts())
-      cnV2InitDefaultFonts()
-    )
-    dbu = car(errset(cv~>DBUPerUU))
-    unless(numberp(dbu) && dbu > 0 dbu = 160.0)
-
-    ; Pass A: batch all codepoints across all notes per (fontKey, style) so IPC runs at most once per font/style!
-    batchTable = makeTable('cnV2BatchCps nil)
-    batchMeta = makeTable('cnV2BatchMeta nil)
-    foreach(entry notes
-      props = cadr(entry)
-      fontKey = cnV2ResolveRegisteredFont(props->font)
-      style = cnV2NormalizeStyle(props->style)
-      cps = cnV2DecodeUtf8Safe(props->text)
-      when(dtpr(cps)
-        bkey = cnV2CacheKey(fontKey style)
-        batchMeta[bkey] = list(fontKey style)
-        batchTable[bkey] = append(cps batchTable[bkey])
-      )
-    )
-    foreach(bkey batchTable->?
-      entry = batchMeta[bkey]
-      when(dtpr(entry)
-        cnV2FetchGlyphs(car(entry) cadr(entry) batchTable[bkey] allowIpc)
-      )
-    )
-
-    ; Pass B: emit hilight primitives grouped by resolved LPP per cv.
-    foreach(entry notes
-      s = car(entry)
-      props = cadr(entry)
-      fontKey = cnV2ResolveRegisteredFont(props->font)
-      style = cnV2NormalizeStyle(props->style)
-      color = cnV2NormalizeColor(props->color)
-      cps = cnV2DecodeUtf8Safe(props->text)
-
-      when(dtpr(cps) && dtpr(props->xy)
-        layout = cnV2LayoutNote(
-          fontKey style cps props->xy
-          (if numberp(props->height) && props->height > 0 then props->height else 0.1)
-          props->justify props->orient props->lineSpacing dbu
-        )
-        when(dtpr(layout)
-          wb = car(layout)
-          prims = cadr(layout)
-          resLpp = cnV2ResolveColorLpp(cv style color)
-          lpp = car(resLpp)
-          isSolidPkt = cadr(resLpp)
-          hsKey = sprintf(nil "%s:%s" car(lpp) cadr(lpp))
-          hs = hsByKey[hsKey]
-          unless(hs
-            hs = car(errset(geCreateHilightSet(cv lpp nil)))
-            when(hs
-              hs~>enable = t
-              hsByKey[hsKey] = hs
-              hsList = cons(hs hsList)
-            )
-          )
-          when(hs && dtpr(prims)
-            cnV2EmitPrimitives(hs style isSolidPkt dbu prims)
-            bboxes = cons(list(s wb) bboxes)
-            rendered = rendered + 1
-          )
-        )
-      )
     )
 
     cnV2HilightSets[cv] = reverse(hsList)
     cnV2BBoxTable[cv] = reverse(bboxes)
     return(rendered)
+  )
+)
+
+;; ----------------------------------------------------------------------------
+;; 6. Live Yellow Placement Ghost Preview Helpers (Zero DB Mutation, O(1) Tick)
+;; ----------------------------------------------------------------------------
+
+; Precompute placement preview data ONCE before enterPoint starts so every
+; 100ms cursor-move tick is pure O(1) translation with zero IPC and zero DB edits.
+procedure(cnV2PrepareGhostData(cv spec)
+  prog((txt fontKey style hVal normJust normOrient ls dbu eff oaSlot
+        cps layout prims mode)
+    unless(dtpr(spec)
+      return(nil)
+    )
+    txt = if(stringp(spec->text) then spec->text else "")
+    unless(strlen(txt) > 0
+      return(nil)
+    )
+    fontKey = if(stringp(spec->font) && strlen(spec->font) > 0 then spec->font else "sarasa-regular")
+    style = cnV2NormalizeStyle(spec->style)
+    hVal = if(numberp(spec->height) && spec->height > 0 then float(spec->height) else 0.1)
+    normJust = cnV2NormalizeJustify(spec->justify)
+    normOrient = cnV2NormalizeOrient(spec->orient)
+    ls = if(numberp(spec->lineSpacing) && spec->lineSpacing > 0 then float(spec->lineSpacing) else 1.25)
+
+    dbu = when(cv car(errset(cv~>DBUPerUU)))
+    unless(numberp(dbu) && dbu > 0 dbu = 160.0)
+    dbu = float(dbu)
+
+    eff = if(isCallable('cnV2ResolveEngine) then cnV2ResolveEngine(cnV2RenderEngine) else 'overlay)
+    oaSlot = when(eff == 'native && isCallable('geAddHilightLabel)
+               cnV2ResolveNativeSlot(fontKey style)
+             )
+
+    if(stringp(oaSlot) && strlen(oaSlot) > 0 then
+      mode = 'native
+      prims = nil
+    else
+      mode = 'overlay
+      when(null(cnV2ListFonts())
+        cnV2InitDefaultFonts()
+      )
+      fontKey = cnV2ResolveRegisteredFont(fontKey)
+      cps = cnV2DecodeUtf8Safe(txt)
+      prims = nil
+      when(dtpr(cps)
+        cnV2FetchGlyphs(fontKey style cps t)
+        layout = cnV2LayoutNote(fontKey style cps list(0.0 0.0) hVal normJust normOrient ls dbu)
+        when(dtpr(layout)
+          prims = cadr(layout)
+        )
+      )
+    )
+
+    return(list(nil
+      'mode mode
+      'text txt
+      'font fontKey
+      'style style
+      'height hVal
+      'justify normJust
+      'orient normOrient
+      'oaSlot oaSlot
+      'dbu dbu
+      'prims prims
+      'lastObjs nil
+    ))
+  )
+)
+
+; Draw ONLY crisp yellow Chinese text preview at pt on hs (NO rectangle border!).
+; Deletes any previously drawn ghost objects first; returns list of newly created hilight objects.
+procedure(cnV2RenderGhostAt(hs cv ghostData pt @optional (prevObjs nil))
+  prog((toDel o dbu px py newObjs obj bx x0 y0 x1 y1 pl spts p)
+    unless(hs && dtpr(ghostData) && dtpr(pt) && numberp(car(pt)) && numberp(cadr(pt))
+      return(nil)
+    )
+    when(isCallable('geIsValidHilightSet) && !car(errset(geIsValidHilightSet(hs)))
+      return(nil)
+    )
+
+    ; Clean previous ghost objects from hs (accepts explicit prevObjs or internally tracked lastObjs)
+    toDel = if(dtpr(prevObjs) then prevObjs else ghostData->lastObjs)
+    when(dtpr(toDel) && isCallable('geDeleteHilightObject)
+      foreach(o toDel
+        when(o
+          errset(geDeleteHilightObject(o))
+        )
+      )
+    )
+    putprop(ghostData nil 'lastObjs)
+
+    dbu = if(numberp(ghostData->dbu) && ghostData->dbu > 0 then float(ghostData->dbu) else 160.0)
+    px = round(float(car(pt)) * dbu) / dbu
+    py = round(float(cadr(pt)) * dbu) / dbu
+    newObjs = nil
+
+    if(ghostData->mode == 'native && isCallable('geAddHilightLabel) && stringp(ghostData->oaSlot) then
+      obj = car(errset(geAddHilightLabel(
+        hs
+        list(px py)
+        ghostData->text
+        ghostData->justify
+        ghostData->orient
+        ghostData->oaSlot
+        ghostData->height
+        nil
+        nil
+      )))
+      when(obj
+        newObjs = cons(obj newObjs)
+      )
+    else
+      if(ghostData->style == "solid" then
+        foreach(bx ghostData->prims
+          x0 = px + nth(0 bx)
+          y0 = py + nth(1 bx)
+          x1 = px + nth(2 bx)
+          y1 = py + nth(3 bx)
+          obj = car(errset(geAddHilightPolygon(hs list(
+            list(x0 y0) list(x1 y0) list(x1 y1) list(x0 y1)
+          ))))
+          when(obj
+            newObjs = cons(obj newObjs)
+          )
+        )
+      else
+        foreach(pl ghostData->prims
+          spts = nil
+          foreach(p pl
+            spts = cons(list(px + car(p) py + cadr(p)) spts)
+          )
+          spts = reverse(spts)
+          when(length(spts) >= 2
+            obj = car(errset(geAddHilightPath(hs spts 0)))
+            when(obj
+              newObjs = cons(obj newObjs)
+            )
+          )
+        )
+      )
+    )
+
+    newObjs = reverse(newObjs)
+    putprop(ghostData newObjs 'lastObjs)
+    return(newObjs)
   )
 )
 
@@ -4386,6 +5556,9 @@ procedure(cnV2CurWinCB(winNum)
 )
 
 procedure(cnV2WinCloseCB(win)
+  when(win && boundp('cnV2GhostWin) && cnV2GhostWin == win && isCallable('cnV2GhostStop)
+    car(errset(cnV2GhostStop()))
+  )
   when(win && tablep(cnV2TrackedWins)
     remove(win cnV2TrackedWins)
   )
@@ -4397,6 +5570,9 @@ procedure(cnV2WinCloseCB(win)
 
 procedure(cnV2PurgeCB(cv)
   when(cv
+    when(boundp('cnV2GhostCv) && cnV2GhostCv == cv && isCallable('cnV2GhostStop)
+      car(errset(cnV2GhostStop()))
+    )
     when(isCallable('cnV2ClearCellView)
       errset(cnV2ClearCellView(cv))
     )
@@ -4641,6 +5817,9 @@ procedure(cnV2Uninstall()
   let((wins cv cvsToClear preTrigs)
     cnV2Active = nil
     cnV2StopWatcher()
+    when(isCallable('cnV2GhostStop)
+      car(errset(cnV2GhostStop()))
+    )
 
     when(isCallable('hiUnregCurWindowTrigger)
       errset(hiUnregCurWindowTrigger('cnV2CurWinCB))
@@ -4747,6 +5926,7 @@ unless(boundp('cnV2UiPendingSpec) cnV2UiPendingSpec = nil)
 unless(boundp('cnV2UiMoveLbl) cnV2UiMoveLbl = nil)
 unless(boundp('cnV2UiLastSpec) cnV2UiLastSpec = nil)
 unless(boundp('cnV2Form) cnV2Form = nil)
+unless(boundp('cnV2SlotMgrForm) cnV2SlotMgrForm = nil)
 unless(boundp('cnV2PulldownMenu) cnV2PulldownMenu = nil)
 unless(boundp('cnV2EnableBannerMenu) cnV2EnableBannerMenu = nil)
 unless(boundp('cnV2NoteButtonEnabled) cnV2NoteButtonEnabled = t)
@@ -4764,6 +5944,20 @@ unless(boundp('cnV2GuiIpcCid) cnV2GuiIpcCid = nil)
 unless(boundp('cnV2GuiIpcCtx) && tablep(cnV2GuiIpcCtx)
   cnV2GuiIpcCtx = makeTable('cnV2GuiIpcCtx nil)
 )
+
+;; Live yellow cursor-following placement ghost preview state
+unless(boundp('cnV2GhostEnabled) cnV2GhostEnabled = t)
+unless(boundp('cnV2GhostActive) cnV2GhostActive = nil)
+unless(boundp('cnV2GhostWin) cnV2GhostWin = nil)
+unless(boundp('cnV2GhostCv) cnV2GhostCv = nil)
+unless(boundp('cnV2GhostHs) cnV2GhostHs = nil)
+unless(boundp('cnV2GhostObjs) cnV2GhostObjs = nil)
+unless(boundp('cnV2GhostData) cnV2GhostData = nil)
+unless(boundp('cnV2GhostLastPt) cnV2GhostLastPt = nil)
+unless(boundp('cnV2GhostCmd) cnV2GhostCmd = nil)
+unless(boundp('cnV2GhostSeq) && fixp(cnV2GhostSeq) cnV2GhostSeq = 0)
+unless(boundp('cnV2GhostTicks) && fixp(cnV2GhostTicks) cnV2GhostTicks = 0)
+unless(boundp('cnV2GhostSeenCmd) cnV2GhostSeenCmd = nil)
 
 ;; ----------------------------------------------------------------------------
 ;; GUI Availability & Choice Mapping Helpers
@@ -4997,6 +6191,36 @@ procedure(cnV2UiJsonStringArray(items)
   )
 )
 
+procedure(cnV2UiFontLabelForKey(fontKey)
+  let((badge)
+    badge = if(isCallable('cnV2NativeFontBadge) then
+              car(errset(cnV2NativeFontBadge(fontKey)))
+            else
+              nil
+            )
+    if(stringp(badge) && strlen(badge) > 0 then
+      sprintf(nil "%s  %s" fontKey badge)
+    else
+      fontKey
+    )
+  )
+)
+
+procedure(cnV2UiJsonFontLabels(fonts)
+  let((parts)
+    parts = nil
+    foreach(fk fonts
+      when(stringp(fk) && strlen(fk) > 0
+        parts = cons(
+          strcat(cnV2UiJsonEscapeStr(fk) ":" cnV2UiJsonEscapeStr(cnV2UiFontLabelForKey(fk)))
+          parts
+        )
+      )
+    )
+    strcat("{" buildString(reverse(parts) ",") "}")
+  )
+)
+
 procedure(cnV2UiUtf8ToHex(str)
   let((s n i b parts)
     s = if(stringp(str) then str else "")
@@ -5042,6 +6266,7 @@ procedure(cnV2UiBuildInitJson(action props)
       "{\"action\":" cnV2UiJsonEscapeStr(action)
       ",\"text\":" cnV2UiJsonEscapeStr(text)
       ",\"fonts\":" cnV2UiJsonStringArray(fonts)
+      ",\"fontLabels\":" cnV2UiJsonFontLabels(fonts)
       ",\"font\":" cnV2UiJsonEscapeStr(font)
       ",\"style\":" cnV2UiJsonEscapeStr(style)
       ",\"color\":" cnV2UiJsonEscapeStr(color)
@@ -5165,16 +6390,301 @@ procedure(cnV2GuiAlistVal(alist key @optional (defaultVal nil))
   )
 )
 
-procedure(cnV2UiStartPlaceEnterPoint()
-  if(isCallable('enterPoint) then
-    enterPoint(
-      ?prompts list("Click location to place CN Note v2 (ESC to cancel):")
-      ?doneProc "cnV2UiPlaceDoneProc"
-      ?cmdName "Place CN Note v2"
+
+;; ----------------------------------------------------------------------------
+;; Live Yellow Cursor-Following Placement Ghost Preview (10 FPS, zero flicker)
+;; ----------------------------------------------------------------------------
+
+procedure(cnV2GhostResolveWindow(@optional win)
+  prog((w schWin)
+    w = win
+    unless(w && isCallable('windowp) && windowp(w) &&
+           (!isCallable('hiIsWindowOpen) || car(errset(hiIsWindowOpen(w))))
+      w = if(isCallable('hiGetCurrentWindow) then car(errset(hiGetCurrentWindow())) else nil)
     )
-  else
-    warn("[cnfont_v2] enterPoint unavailable.\n")
-    nil
+    when(w && isCallable('cnV2IsSchematicWindow) && cnV2IsSchematicWindow(w)
+      return(w)
+    )
+    schWin = nil
+    when(isCallable('hiGetWindowList)
+      foreach(cand car(errset(hiGetWindowList()))
+        when(null(schWin) && isCallable('cnV2IsSchematicWindow) && cnV2IsSchematicWindow(cand)
+          schWin = cand
+        )
+      )
+    )
+    when(schWin
+      when(isCallable('hiSetCurrentWindow)
+        errset(hiSetCurrentWindow(schWin))
+      )
+      return(schWin)
+    )
+    return(w)
+  )
+)
+
+procedure(cnV2GhostResolveLpp(cv)
+  let((tf lpp)
+    lpp = list("device" "annotate")
+    tf = when(cv && isCallable('techGetTechFile) car(errset(techGetTechFile(cv))))
+    when(tf && isCallable('techGetLP)
+      unless(car(errset(techGetLP(tf lpp)))
+        when(car(errset(techGetLP(tf list("annotate" "drawing"))))
+          lpp = list("annotate" "drawing")
+        )
+      )
+    )
+    lpp
+  )
+)
+
+procedure(cnV2GhostSnapPt(cv pt)
+  let((dbu x y)
+    if(dtpr(pt) && numberp(car(pt)) && numberp(cadr(pt)) then
+      dbu = if(cv && isCallable('dbobjectp) && dbobjectp(cv) &&
+               numberp(car(errset(cv~>DBUPerUU))) && cv~>DBUPerUU > 0 then
+              float(cv~>DBUPerUU)
+            else
+              160.0
+            )
+      x = float(round(float(car(pt)) * dbu)) / dbu
+      y = float(round(float(cadr(pt)) * dbu)) / dbu
+      list(x y)
+    else
+      nil
+    )
+  )
+)
+
+procedure(cnV2GhostClearObjs()
+  when(listp(cnV2GhostObjs) && isCallable('geDeleteHilightObject)
+    foreach(o cnV2GhostObjs
+      when(o
+        errset(geDeleteHilightObject(o))
+      )
+    )
+  )
+  cnV2GhostObjs = nil
+  t
+)
+
+procedure(cnV2GhostDrawAt(pt)
+  prog((objs)
+    unless(cnV2GhostHs && cnV2GhostCv && cnV2GhostData && dtpr(pt)
+      return(nil)
+    )
+    when(isCallable('geIsValidHilightSet) && !car(errset(geIsValidHilightSet(cnV2GhostHs)))
+      return(nil)
+    )
+    when(isCallable('cnV2RenderGhostAt)
+      objs = car(errset(cnV2RenderGhostAt(cnV2GhostHs cnV2GhostCv cnV2GhostData pt cnV2GhostObjs)))
+      cnV2GhostObjs = if(listp(objs) then objs else nil)
+      return(cnV2GhostObjs)
+    )
+    return(nil)
+  )
+)
+
+procedure(cnV2GhostStop()
+  let((win hs isValid remObjs)
+    cnV2GhostActive = nil
+    cnV2GhostSeq = if(boundp('cnV2GhostSeq) && fixp(cnV2GhostSeq) then cnV2GhostSeq + 1 else 1)
+    win = cnV2GhostWin
+    hs = cnV2GhostHs
+
+    cnV2GhostClearObjs()
+    when(dtpr(cnV2GhostData)
+      errset(putprop(cnV2GhostData nil 'lastObjs))
+    )
+
+    when(hs
+      isValid = if(isCallable('geIsValidHilightSet) then
+                  car(errset(geIsValidHilightSet(hs)))
+                else
+                  t
+                )
+      when(isValid
+        remObjs = car(errset(hs~>objects))
+        when(listp(remObjs) && isCallable('geDeleteHilightObject)
+          foreach(o remObjs
+            when(o
+              errset(geDeleteHilightObject(o))
+            )
+          )
+        )
+        when(isCallable('geDeleteHilightSet)
+          errset(geDeleteHilightSet(hs))
+        )
+      )
+    )
+
+    cnV2GhostWin = nil
+    cnV2GhostCv = nil
+    cnV2GhostHs = nil
+    cnV2GhostObjs = nil
+    cnV2GhostData = nil
+    cnV2GhostLastPt = nil
+    cnV2GhostCmd = nil
+    cnV2GhostTicks = 0
+    cnV2GhostSeenCmd = nil
+
+    when(win && isCallable('windowp) && windowp(win) &&
+         (!isCallable('hiIsWindowOpen) || car(errset(hiIsWindowOpen(win)))) &&
+         isCallable('hiRedraw)
+      errset(hiRedraw(win))
+    )
+    t
+  )
+)
+
+procedure(cnV2GhostStart(win spec @optional (cmdName "Place CN Note v2"))
+  prog((w cv gdata lpp hs rawPt pt seq)
+    cnV2GhostStop()
+    when(boundp('cnV2GhostEnabled) && !cnV2GhostEnabled
+      return(nil)
+    )
+    unless(isCallable('hiGraphicMode) && car(errset(hiGraphicMode())) &&
+           isCallable('geCreateHilightSet) && isCallable('hiGetPoint) &&
+           isCallable('hiRegTimer) && isCallable('cnV2PrepareGhostData) &&
+           isCallable('cnV2RenderGhostAt)
+      return(nil)
+    )
+    unless(spec && stringp(spec->text) && strlen(spec->text) > 0
+      return(nil)
+    )
+    w = cnV2GhostResolveWindow(win)
+    unless(w && isCallable('windowp) && windowp(w) &&
+           (!isCallable('hiIsWindowOpen) || car(errset(hiIsWindowOpen(w))))
+      return(nil)
+    )
+    cv = nil
+    when(isCallable('geGetEditCellView)
+      cv = car(errset(geGetEditCellView(w)))
+    )
+    unless(cv && isCallable('dbobjectp) && dbobjectp(cv)
+      when(isCallable('geGetWindowCellView)
+        cv = car(errset(geGetWindowCellView(w)))
+      )
+    )
+    unless(cv && isCallable('dbobjectp) && dbobjectp(cv)
+      when(isCallable('geGetEditCellView)
+        cv = car(errset(geGetEditCellView()))
+      )
+    )
+    unless(cv && isCallable('dbobjectp) && dbobjectp(cv)
+      return(nil)
+    )
+
+    gdata = car(errset(cnV2PrepareGhostData(cv spec)))
+    unless(gdata
+      return(nil)
+    )
+
+    lpp = cnV2GhostResolveLpp(cv)
+    hs = car(errset(geCreateHilightSet(cv lpp nil)))
+    unless(hs
+      return(nil)
+    )
+    hs~>enable = t
+
+    cnV2GhostSeq = if(boundp('cnV2GhostSeq) && fixp(cnV2GhostSeq) then cnV2GhostSeq + 1 else 1)
+    seq = cnV2GhostSeq
+    cnV2GhostActive = t
+    cnV2GhostWin = w
+    cnV2GhostCv = cv
+    cnV2GhostHs = hs
+    cnV2GhostObjs = nil
+    cnV2GhostData = gdata
+    cnV2GhostLastPt = nil
+    cnV2GhostCmd = if(stringp(cmdName) && strlen(cmdName) > 0 then cmdName else nil)
+    cnV2GhostTicks = 0
+    cnV2GhostSeenCmd = nil
+
+    rawPt = car(errset(hiGetPoint(w)))
+    pt = cnV2GhostSnapPt(cv rawPt)
+    when(dtpr(pt)
+      cnV2GhostDrawAt(pt)
+      cnV2GhostLastPt = pt
+      when(isCallable('hiRedraw)
+        errset(hiRedraw(w))
+      )
+    )
+
+    errset(hiRegTimer(sprintf(nil "cnV2GhostTick(%d)" seq) 1))
+    return(t)
+  )
+)
+
+procedure(cnV2GhostTick(@optional seq)
+  prog((curCmd curCmdStr rawPt pt)
+    unless(cnV2GhostActive
+      return(nil)
+    )
+    when(fixp(seq) && seq != cnV2GhostSeq
+      return(nil)
+    )
+    unless((!boundp('cnV2Active) || cnV2Active) &&
+           cnV2GhostWin && isCallable('windowp) && windowp(cnV2GhostWin) &&
+           (!isCallable('hiIsWindowOpen) || car(errset(hiIsWindowOpen(cnV2GhostWin)))) &&
+           cnV2GhostCv && isCallable('dbobjectp) && dbobjectp(cnV2GhostCv) &&
+           cnV2GhostHs && (!isCallable('geIsValidHilightSet) || car(errset(geIsValidHilightSet(cnV2GhostHs))))
+      cnV2GhostStop()
+      return(nil)
+    )
+
+    cnV2GhostTicks = if(fixp(cnV2GhostTicks) then cnV2GhostTicks + 1 else 1)
+
+    ;; Self-stop if our enterPoint command ended (with 1-tick startup grace)
+    when(stringp(cnV2GhostCmd) && isCallable('hiGetCurrentCmd)
+      curCmd = car(errset(hiGetCurrentCmd(cnV2GhostWin)))
+      curCmdStr = cond(
+        (stringp(curCmd) curCmd)
+        (symbolp(curCmd) get_pname(curCmd))
+        (t nil)
+      )
+      if(curCmdStr == cnV2GhostCmd then
+        cnV2GhostSeenCmd = t
+      else
+        when(cnV2GhostSeenCmd || cnV2GhostTicks > 1
+          cnV2GhostStop()
+          return(nil)
+        )
+      )
+    )
+
+    rawPt = car(errset(hiGetPoint(cnV2GhostWin)))
+    pt = cnV2GhostSnapPt(cnV2GhostCv rawPt)
+    when(dtpr(pt) && !equal(pt cnV2GhostLastPt)
+      cnV2GhostDrawAt(pt)
+      cnV2GhostLastPt = pt
+      when(isCallable('hiRedraw)
+        errset(hiRedraw(cnV2GhostWin))
+      )
+    )
+
+    when(cnV2GhostActive && (!fixp(seq) || seq == cnV2GhostSeq) && isCallable('hiRegTimer)
+      errset(hiRegTimer(sprintf(nil "cnV2GhostTick(%d)" cnV2GhostSeq) 1))
+    )
+    return(t)
+  )
+)
+
+procedure(cnV2UiStartPlaceEnterPoint()
+  let((win)
+    if(isCallable('enterPoint) then
+      win = cnV2GhostResolveWindow(nil)
+      when(cnV2UiPendingSpec
+        car(errset(cnV2GhostStart(win cnV2UiPendingSpec "Place CN Note v2")))
+      )
+      enterPoint(
+        ?prompts list("Click location to place CN Note v2 (ESC to cancel):")
+        ?doneProc "cnV2UiPlaceDoneProc"
+        ?cmdName "Place CN Note v2"
+      )
+    else
+      warn("[cnfont_v2] enterPoint unavailable.\n")
+      nil
+    )
   )
 )
 
@@ -5415,7 +6925,10 @@ procedure(cnV2UiReadFormSpec(form)
 
 procedure(cnV2UiPlaceDoneProc(win done pts)
   let((pt cv spec lbl)
-    if(done && listp(pts) && car(pts) && cnV2UiPendingSpec then
+    cnV2GhostStop()
+    spec = cnV2UiPendingSpec
+    cnV2UiPendingSpec = nil
+    if(done && listp(pts) && car(pts) && spec then
       pt = car(pts)
       cv = nil
       when(win && isCallable('geGetEditCellView)
@@ -5424,7 +6937,6 @@ procedure(cnV2UiPlaceDoneProc(win done pts)
       unless(cv
         cv = car(errset(geGetEditCellView()))
       )
-      spec = cnV2UiPendingSpec
       cond(
         (null(cv)
           warn("[cnfont_v2] No active editable schematic cellView.\n")
@@ -5475,6 +6987,7 @@ procedure(cnV2UiEditPickDoneProc(win done pts)
 
 procedure(cnV2UiMoveTargetDoneProc(win done pts)
   let((pt lbl)
+    cnV2GhostStop()
     lbl = cnV2UiMoveLbl
     cnV2UiMoveLbl = nil
     when(done && listp(pts) && car(pts) && cnV2IsV2Note(lbl)
@@ -5498,6 +7011,12 @@ procedure(cnV2UiMovePickDoneProc(win done pts)
       if(hit then
         cnV2UiMoveLbl = hit
         when(isCallable('enterPoint)
+          let((mprops)
+            mprops = cnV2ReadNoteProps(hit)
+            when(mprops
+              car(errset(cnV2GhostStart(win mprops "Move CN Note v2 Target")))
+            )
+          )
           enterPoint(
             ?prompts list("Click new anchor point for CN Note v2 (ESC to cancel):")
             ?doneProc "cnV2UiMoveTargetDoneProc"
@@ -5806,6 +7325,12 @@ procedure(cnV2MoveInteractive()
     if(hit then
       cnV2UiMoveLbl = hit
       when(isCallable('enterPoint)
+        let((mprops)
+          mprops = cnV2ReadNoteProps(hit)
+          when(mprops
+            car(errset(cnV2GhostStart(nil mprops "Move CN Note v2 Target")))
+          )
+        )
         enterPoint(
           ?prompts list("Click new anchor point for selected CN Note v2 (ESC to cancel):")
           ?doneProc "cnV2UiMoveTargetDoneProc"
@@ -5898,10 +7423,261 @@ procedure(cnV2RefreshAllAction()
   )
 )
 
+procedure(cnV2UiNativeSlotOrder()
+  list("stick" "roman" "gothic" "fixed" "euroStyle" "milSpec" "script" "swedish")
+)
+
+procedure(cnV2UiSlotFieldSym(slotName)
+  stringToSymbol(strcat("cnV2Slot_" slotName))
+)
+
+procedure(cnV2UiActiveOverrideMappingStr()
+  prog((val)
+    when(isCallable('cnV2VersionAtLeast) && car(errset(cnV2VersionAtLeast(25 1))) &&
+         isCallable('envIsVal) && isCallable('envGetVal) &&
+         car(errset(envIsVal("graphic" "fontsOverrideMapping")))
+      val = car(errset(envGetVal("graphic" "fontsOverrideMapping")))
+      when(stringp(val) return(val))
+    )
+    return("")
+  )
+)
+
+procedure(cnV2UiFormatSlotTable()
+  let((assigns lines slot fk ps mapVal)
+    lines = nil
+    when(isCallable('cnV2NativeGetSlotAssignments)
+      assigns = car(errset(cnV2NativeGetSlotAssignments()))
+      when(listp(assigns) && dtpr(assigns)
+        lines = cons("" lines)
+        lines = cons("--- IC25.1+ Native TrueType OA Font Slots (8) ---" lines)
+        foreach(entry assigns
+          slot = car(entry)
+          fk = cadr(entry)
+          ps = caddr(entry)
+          if(stringp(fk) && strlen(fk) > 0 then
+            lines = cons(
+              sprintf(nil "  %-10s -> %-18s (%s)"
+                slot fk if(stringp(ps) && strlen(ps) > 0 then ps else "?"))
+              lines
+            )
+          else
+            lines = cons(sprintf(nil "  %-10s -> (unassigned)" slot) lines)
+          )
+        )
+        mapVal = cnV2UiActiveOverrideMappingStr()
+        lines = cons(
+          sprintf(nil "fontsOverrideMapping: %s" if(stringp(mapVal) && strlen(mapVal) > 0 then mapVal else "(empty)"))
+          lines
+        )
+      )
+    )
+    if(lines then buildString(reverse(lines) "\n") else "")
+  )
+)
+
 procedure(cnV2ShowStatus()
-  let((st)
+  let((st slotTbl fullMsg)
     st = cnV2Status(t)
-    cnV2UiInfoBox("CNFont v2 Status / External Fonts" st)
+    slotTbl = cnV2UiFormatSlotTable()
+    fullMsg = if(stringp(slotTbl) && strlen(slotTbl) > 0 then strcat(st "\n" slotTbl) else st)
+    cnV2UiInfoBox("CNFont v2 Status / External Fonts" fullMsg)
+  )
+)
+
+;; ----------------------------------------------------------------------------
+;; Interactive 8-Slot IC25.1+ Native TrueType Manager (fontsOverrideMapping)
+;; ----------------------------------------------------------------------------
+
+procedure(cnV2SlotMgrCollectState()
+  let((assigns assignTbl eligible choices fk)
+    assignTbl = makeTable('cnV2SlotAssignTmp nil)
+    assigns = if(isCallable('cnV2NativeGetSlotAssignments) then
+                car(errset(cnV2NativeGetSlotAssignments()))
+              else
+                nil
+              )
+    eligible = if(isCallable('cnV2NativeEligibleFonts) then
+                 car(errset(cnV2NativeEligibleFonts()))
+               else
+                 nil
+               )
+    unless(listp(eligible) eligible = nil)
+    choices = cons("(none)" copy(eligible))
+    when(listp(assigns)
+      foreach(entry assigns
+        when(listp(entry) && stringp(car(entry))
+          fk = cadr(entry)
+          when(stringp(fk) && strlen(fk) > 0
+            assignTbl[car(entry)] = fk
+            unless(member(fk choices)
+              choices = append(choices list(fk))
+            )
+          )
+        )
+      )
+    )
+    list(choices assignTbl)
+  )
+)
+
+procedure(cnV2SlotMgrRefreshFields(f)
+  prog((state choices assignTbl slot sym fld val mapStr)
+    unless(f && isCallable('hiIsForm) && hiIsForm(f)
+      return(nil)
+    )
+    state = cnV2SlotMgrCollectState()
+    choices = car(state)
+    assignTbl = cadr(state)
+    foreach(slot cnV2UiNativeSlotOrder()
+      sym = cnV2UiSlotFieldSym(slot)
+      fld = get(f sym)
+      when(fld
+        val = assignTbl[slot]
+        unless(stringp(val) && strlen(val) > 0 && member(val choices)
+          val = "(none)"
+        )
+        when(member("(none)" fld->choices)
+          errset(fld->value = "(none)")
+        )
+        errset(fld->choices = choices)
+        errset(fld->value = val)
+      )
+    )
+    when(get(f 'cnV2SlotStatusField)
+      f->cnV2SlotStatusField->value = cnV2UiRuntimeSummary()
+    )
+    when(get(f 'cnV2SlotMappingField)
+      mapStr = cnV2UiActiveOverrideMappingStr()
+      f->cnV2SlotMappingField->value = if(stringp(mapStr) && strlen(mapStr) > 0 then mapStr else "(empty)")
+    )
+    return(t)
+  )
+)
+
+procedure(cnV2SlotMgrApplyCB(form)
+  prog((pairs slot sym fld val res)
+    unless(form && isCallable('hiIsForm) && hiIsForm(form)
+      return(nil)
+    )
+    pairs = nil
+    foreach(slot cnV2UiNativeSlotOrder()
+      sym = cnV2UiSlotFieldSym(slot)
+      fld = get(form sym)
+      val = if(fld then fld->value else "(none)")
+      when(!stringp(val) || strlen(val) == 0 || val == "(none)"
+        val = nil
+      )
+      pairs = cons(list(slot val) pairs)
+    )
+    pairs = reverse(pairs)
+    if(isCallable('cnV2NativeAssignSlots) then
+      res = car(errset(cnV2NativeAssignSlots(pairs)))
+      cnV2SlotMgrRefreshFields(form)
+      when(isCallable('avsSetMenuItemText)
+        errset(avsSetMenuItemText('cnV2AvsEngine cnV2UiRenderModeMenuText()))
+      )
+      printf("[cnfont_v2] Updated Native TTF 8-slot fontsOverrideMapping: %s\n"
+        cnV2UiActiveOverrideMappingStr())
+      return(res)
+    else
+      warn("[cnfont_v2] cnV2NativeAssignSlots is unavailable.\n")
+      return(nil)
+    )
+  )
+)
+
+procedure(cnV2SlotMgrCancelCB(form)
+  t
+)
+
+procedure(cnV2SlotMgrEnsureForm()
+  prog((state choices assignTbl hintLbl fields idx y slot sym val fld statusFld mapFld mapStr)
+    unless(cnV2UiAvailable()
+      return(nil)
+    )
+    unless(boundp('cnV2SlotMgrForm) && cnV2SlotMgrForm && isCallable('hiIsForm) && hiIsForm(cnV2SlotMgrForm)
+      state = cnV2SlotMgrCollectState()
+      choices = car(state)
+      assignTbl = cadr(state)
+
+      hintLbl = hiCreateLabel(
+        ?name 'cnV2SlotHintLbl
+        ?labelText "Assign up to 8 IC25.1+ Native TTF OA slots (unmapped fonts auto-use Vector Overlay):"
+      )
+      fields = list(list(hintLbl list(10 10) list(540 24)))
+      idx = 0
+      foreach(slot cnV2UiNativeSlotOrder()
+        idx = idx + 1
+        y = 42 + (idx - 1) * 34
+        sym = cnV2UiSlotFieldSym(slot)
+        val = assignTbl[slot]
+        unless(stringp(val) && strlen(val) > 0 && member(val choices)
+          val = "(none)"
+        )
+        fld = hiCreateCyclicField(
+          ?name sym
+          ?prompt sprintf(nil "Slot %d (%s)" idx slot)
+          ?choices choices
+          ?value val
+        )
+        fields = append(fields list(list(fld list(10 y) list(540 28) 150)))
+      )
+
+      statusFld = hiCreateStringField(
+        ?name 'cnV2SlotStatusField
+        ?prompt "Render Status"
+        ?value cnV2UiRuntimeSummary()
+        ?editable nil
+      )
+      mapStr = cnV2UiActiveOverrideMappingStr()
+      mapFld = hiCreateStringField(
+        ?name 'cnV2SlotMappingField
+        ?prompt "fontsOverrideMapping"
+        ?value if(stringp(mapStr) && strlen(mapStr) > 0 then mapStr else "(empty)")
+        ?editable nil
+      )
+      fields = append(fields list(
+        list(statusFld list(10 322) list(540 28) 150)
+        list(mapFld    list(10 356) list(540 28) 150)
+      ))
+
+      cnV2SlotMgrForm = hiCreateAppForm(
+        ?name 'cnV2SlotMgrForm
+        ?formTitle "CN Note - Manage Native TTF Slots (8)"
+        ?callback list("cnV2SlotMgrApplyCB(hiGetCurrentForm())" "cnV2SlotMgrCancelCB(hiGetCurrentForm())")
+        ?buttonLayout 'OKCancelApply
+        ?dontBlock t
+        ?initialSize list(560 440)
+        ?fields fields
+      )
+    )
+    return(cnV2SlotMgrForm)
+  )
+)
+
+procedure(cnV2OpenSlotManager()
+  prog((f)
+    unless(cnV2UiAvailable()
+      warn("[cnfont_v2] GUI is unavailable (-nograph); use cnV2NativeAssignSlots().\n")
+      return(nil)
+    )
+    unless(isCallable('cnV2VersionAtLeast) && car(errset(cnV2VersionAtLeast(25 1)))
+      cnV2UiInfoBox(
+        "CN Note - Native TTF Slots (8)"
+        "IC25.1+ Native TrueType 8-slot fontsOverrideMapping requires Virtuoso IC25.1 or newer.\nOn Pre-IC25.1, all registered fonts render automatically via External TTF Vector Overlays."
+        'cnV2SlotMgrInfoBox
+      )
+      return(nil)
+    )
+    when(isCallable('cnV2NativeAutoInit) &&
+         (!isCallable('cnV2NativeIsReady) || !car(errset(cnV2NativeIsReady())))
+      car(errset(cnV2NativeAutoInit()))
+    )
+    f = cnV2SlotMgrEnsureForm()
+    unless(f return(nil))
+    cnV2SlotMgrRefreshFields(f)
+    return(hiDisplayForm(f))
   )
 )
 
@@ -6413,10 +8189,13 @@ procedure(cnV2HelpText()
     "CN Note - Automatic Compatibility Layer for Chinese Schematic Notes"
     ""
     "Universal Portable Storage + Automatic Version Adaptation:"
-    "  - Every note is stored in one portable OA format (tight figGroup box +"
-    "    fitted ASCII fallback notice, schCheck -> 0 errors, 0 warnings)."
-    "  - On IC25.1+ (when ready): automatically renders every note as crisp"
-    "    anti-aliased Native TrueType via geAddHilightLabel (read-only safe)."
+    "  - Every note is stored in one portable OA format (invisible 2D hitbox +"
+    "    fitted ASCII fallback notice, zero border when unselected, crisp native"
+    "    selection highlight when clicked, schCheck -> 0 errors, 0 warnings)."
+    "  - On IC25.1+ (when ready): renders multi-font anti-aliased Native TrueType"
+    "    across up to 8 configurable OA font slots (Manage Native TTF Slots),"
+    "    auto-falling back per-note to Vector Overlay for custom mid-session TTFs."
+    "  - Live borderless yellow cursor-following placement preview during click."
     "  - On IC6.1 / IC23.1 (or fallback): automatically renders the exact same"
     "    notes as External TTF Vector Overlays (zero DB edits)."
     "  - Live toggle anytime: Settings -> Render Mode switches all open"
@@ -6452,6 +8231,7 @@ procedure(cnV2BuildLoaderItems()
       list('submenu 'cnV2SettingsSub "Settings"
         list(
           list('cnV2AvsEngine    engLbl "cnV2CycleRenderEngine()")
+          list('cnV2AvsSlots     "Manage Native TTF Slots (8)..." "cnV2OpenSlotManager()")
           list('cnV2AvsToggleBtn btnLbl "cnV2ToggleNoteButton()")
           list('cnV2AvsToggleQ   qLbl   "cnV2ToggleQHook()")
           list('cnV2AvsNativeFrm "Native Virtuoso Form (Fallback)..." "cnV2OpenNativeForm(nil)")
@@ -6487,117 +8267,121 @@ procedure(cnV2RegisterWithLoader()
 ;; ============================================================================
 
 procedure(cnV2BundleHash()
-  "1d87b540760b"
+  "c6923ab0347e"
 )
 
-;; Embedded cn_gui.py (zlib9+b64; raw=48393B, z=12590B, b64=16788B, chunks=105, sha256=dc7b3e10b1afcf520f6096a7647cc70a7b0db5a4ac883cfe6fb965461f1106c6)
+;; Embedded cn_gui.py (zlib9+b64; raw=50047B, z=12996B, b64=17328B, chunks=109, sha256=27ced99fdeddd011e06951f6f03f7acae03172b8c97bb6e7846f3e176268d86c)
 procedure(cnV2GuiPayloadChunks()
   '(
-    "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"
+    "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"
   )
 )
 

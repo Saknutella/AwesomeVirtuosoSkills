@@ -5,8 +5,8 @@
 **English** | [简体中文](README.zh-CN.md)
 
 A **single-file, drop-in** pure-SKILL Chinese annotation plugin with an **automatic cross-version compatibility layer** for Cadence Virtuoso Schematic Editor (`IC6.1+` / `IC23.1` / `IC25.1+`):
-- **One universal portable OA format**: Every note is stored as a tight selectable `figGroup` (`annotate/drawing8` box + fitted hidden ASCII fallback notice, `fg~>bBox == bboxRect~>bBox`, `schCheck => (0 0)`).
-- **On IC25.1+ (when ready)**: Automatically renders every note as crisp, per-note colored, anti-aliased **Native TrueType** via `geAddHilightLabel` — **zero OA mutation, works even on read-only schematics**!
+- **One universal portable OA format (zero permanent border)**: Every note is stored as a tight selectable `figGroup` (2D-calibrated invisible space-only `text/drawing` hitbox + fitted hidden ASCII fallback notice, `fg~>bBox == hitbox~>bBox`, `schCheck => (0 0)`): **zero visible border when unselected**, crisp native Cadence selection highlight box when clicked or drag-selected!
+- **On IC25.1+ (when ready)**: Automatically renders multi-font, per-note colored, anti-aliased **Native TrueType** across all **8 configurable OA font slots** (`Sarasa Regular/Bold/SemiBold`, `Noto Sans SC`, `Noto Serif SC` 宋体, `ChillBitmap`, plus live **Manage Native TTF Slots (8)...** & automatic per-note Vector Overlay hybrid fallback for custom `.ttf`s) — **zero OA mutation, works even on read-only schematics**!
 - **On Pre-IC25.1 (or fallback)**: Automatically renders the **exact same schematic notes** as **External TTF Vector Overlays** (`geAddHilightPath` / `geAddHilightPolygon`) — zero OA mutation, read-only safe!
 - **Live 1-click mode toggle**: Switch all open schematics instantaneously between `Auto`, `Native TTF (IC25.1+)`, and `Pre-IC25.1 Vector Overlay` via `AwesomeSkills -> CN Note -> Settings -> Render Mode`.
 
@@ -36,13 +36,13 @@ load("/path/to/AwesomeVirtuosoSkills/skills/cn_note/cn_note.il")
 
 | Action | Native Workflow |
 |---|---|
-| **Place** | Press **`Shift+N`**, **`N`**, or **`Shift+L`** to open Virtuoso's native Note form and click **`CN Note v2 (Chinese)...`** at the top (cleanly exits the native enter-function and launches the high-contrast dark UTF-8 GTK3/Tkinter editor). |
-| **Select** | Click anywhere inside or on the subtle selectable box (`annotate/drawing8`, auto-fallback `text/drawing`), or drag box-select — zero selection overhang even on 1–4 char text. |
+| **Place** | Press **`Shift+N`**, **`N`**, or **`Shift+L`** to open Virtuoso's native Note form and click **`CN Note v2 (Chinese)...`** at the top (launches the high-contrast dark UTF-8 GTK3/Tkinter editor with `[Native: <slot>]` / `[Vector Overlay]` font badges, followed by a **live borderless yellow cursor-following placement preview**). |
+| **Select** | Unselected notes show **pure clean Chinese text with zero visible border**; click anywhere inside the text or drag box-select to trigger Cadence's crisp native selection highlight box (zero overhang even on 1–4 char text). |
 | **Edit** | Select a Chinese note and press **`q`** — opens the UTF-8 editor pre-filled with text, font, style (`Regular`/`Bold`), color, height, justification, and orientation. Pressing `q` on other objects runs stock `Edit Object Properties` (and coexists cleanly with `VPWL Visual Editor`). |
 | **Move / Stretch** | Press **`m`** or **`Shift+M`** — moves the note atomically without distorting its bounding box; display re-syncs automatically. |
 | **Copy** | Press **`c`** — clones the note and all UTF-8 metadata cleanly; display re-syncs automatically. |
 | **Delete / Undo** | Press **`Del`** / **`BackSpace`** (zero orphaned shapes or labels) and **`u`** to undo cleanly. |
-| **Switch Render Mode / Disable** | Under `AwesomeSkills -> CN Note -> Settings ▸`, click **`Render Mode: Auto [Native TTF]`** to flip all open schematics live (even read-only!), view **`Native TTF Setup Guide (IC25.1+)...`**, or toggle **`[ON] CN Note`** in `Manage Skills ▸` (or run `cnV2Uninstall()` in CIW). |
+| **Render Mode / 8 Slots / Disable** | Under `AwesomeSkills -> CN Note -> Settings ▸`, click **`Render Mode: Auto [Native TTF]`** to flip all open schematics live (even read-only!), open **`Manage Native TTF Slots (8)...`** to customize `graphic fontsOverrideMapping` live, view **`Native TTF Setup Guide (IC25.1+)...`**, or toggle **`[ON] CN Note`** in `Manage Skills ▸` (or run `cnV2Uninstall()` in CIW). |
 
 ---
 
@@ -50,15 +50,16 @@ load("/path/to/AwesomeVirtuosoSkills/skills/cn_note/cn_note.il")
 
 ### 1. Unified Automatic Compatibility Layer (IC6.1+ / IC23.1 / IC25.1+)
 - **Zero-Friction Cross-Version Collaboration**: Save a schematic once; teammates on **IC25.1+** automatically get anti-aliased Native TrueType via `geAddHilightLabel`, teammates on **IC6.1 / IC23.1** automatically get crisp External TTF Vector Overlays, and teammates **without the SKILL** see clean ASCII fallback notices with **`schCheck => (0 0)`** — without ever modifying a single OA object on read-only schematics!
-- **Zero Dotfile Modifications**: All `graphic.fontsOverride*` calls are strictly version-guarded (`IC25.1+` + `envIsVal`). On clean IC25.1+ sessions, `CN Note` auto-generates a private 3-line variable-font-rejection `fonts_no_vf.conf` in `/tmp` and auto-discovers single-face CJK PostScript names (e.g. `Sarasa-UI-SC-Regular` / `Sarasa-UI-SC-Bold`). If a session started with a variable CJK font active, `Auto` safely falls back to Vector Overlay with zero warnings.
+- **Multi-Font 8-Slot Native TrueType + Zero Dotfile Modifications**: All `graphic.fontsOverride*` calls are strictly version-guarded (`IC25.1+` + `envIsVal`). On clean IC25.1+ sessions, `CN Note` auto-generates a private variable-font-rejection `fonts_no_vf.conf` in `/tmp`, unpacks `.ttc` collections (`Noto Sans SC` / `Noto Serif SC` 宋体) via a zero-dependency pure-Python stdlib `struct` helper, and maps up to **8 OA font slots** (`stick`..`swedish`) live — customizable anytime via **`Settings -> Manage Native TTF Slots (8)...`** (`cnV2OpenSlotManager()`). Any custom `.ttf` registered mid-session seamlessly renders via per-note **Vector Overlay hybrid fallback** while mapped notes stay Native TrueType.
 - **Full Per-Note Styling in BOTH Modes**: All 5 schematic colors (`white`, `green`, `yellow`, `cyan`, `red`), Regular (`stroke`) & Bold (`solid`), multi-line text, literal underscores (`VDD_1V2`, zero accidental overbars), all 9 justifications, and all orientations (`R0`–`MY`) work identically in both Native TrueType and Vector Overlay modes.
 
-### 2. Pixel-Exact Tight Selectable Boxes & Fallback Preview
-- **Zero Overhang (`fg~>bBox == bboxRect~>bBox`)**: The hidden ASCII fallback label (`text/drawing1`) is automatically fitted strictly inside `bboxRect~>bBox` (`lbl~>height >= 1 DBU`), eliminating wide selection halos on short notes (`"AAAA"`, `"中"`).
+### 2. Borderless Canvas, Native Selection Highlight & Live Placement Preview
+- **Zero Permanent Border (`fg~>bBox == hitbox~>bBox`)**: Uses a 2D-calibrated invisible space-only OA label (`text/drawing`) as the note hitbox with zero DRM/packet modifications (`schCheck => (0 0)`), keeping unselected notes 100% borderless while showing Cadence's exact native selection box on click/box-select (zero overhang even on `"AAAA"`, `"中"`).
+- **Live Yellow Cursor Preview**: During `enterPoint` placement, crisp borderless yellow Chinese text follows the cursor at 10 FPS with zero idle flicker and instant cleanup on click, `Esc`, or uninstall.
 - **Fallback Preview**: Toggle `AwesomeSkills -> CN Note -> Toggle Fallback Preview (No-SKILL View)` anytime to inspect exactly what teammates without the SKILL see.
 
 ### 3. High-Contrast Dark UTF-8 Editor, Self-Healing `/tmp` Extraction & Custom Fonts
-- **Bypasses Virtuoso `LANG=C` Limitation**: Embeds an async **GTK3** (primary, `STYLE_PROVIDER_PRIORITY_USER` dark CSS — crisp white-on-dark popups even under light `GTK_THEME=Adwaita`) / **Tkinter** (automatic fallback) UTF-8 editor with full IME input, clipboard paste, and hex-safe UTF-8 transport (plus a native Virtuoso `\uXXXX` fallback form).
+- **Bypasses Virtuoso `LANG=C` Limitation**: Embeds an async **GTK3** (primary, `STYLE_PROVIDER_PRIORITY_USER` dark CSS — crisp white-on-dark popups even under light `GTK_THEME=Adwaita`) / **Tkinter** (automatic fallback) UTF-8 editor showing live `[Native: <slot>]` vs `[Vector Overlay]` badges in the font dropdown, with full IME input, clipboard paste, and hex-safe UTF-8 transport (plus a native Virtuoso `\uXXXX` fallback form).
 - **Self-Healing Single-File Extraction**: `cn_note.il` embeds `cn_gui.py` and `ttf_vectorize.py` (`zlib9 + base64`) and atomically extracts them into `$TMPDIR/cn_note_<user>_<hash>/` (default `/tmp/...`) — zero writes to `~/.cache`, dotfiles, or read-only repo mounts, and automatically re-extracts on demand if `/tmp` is purged mid-session!
 - **Dynamic External TTF / OTF / TTC Discovery**: Auto-discovers system/user CJK fonts (`$HOME/.local/share/fonts`, `$HOME/.fonts`, `/usr/share/fonts`, `fc-match :lang=zh-cn`) with zero binary fonts committed to git. Register any extra font anytime:
   ```lisp

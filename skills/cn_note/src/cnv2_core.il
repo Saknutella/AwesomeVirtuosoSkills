@@ -466,6 +466,7 @@ procedure(cnV2IsV2Label(obj)
     dbobjectp(obj)
     car(errset(obj~>objType)) == "label"
     cnV2GetPropVal(obj "cnV2Magic") == "cnfont_v2"
+    cnV2GetPropVal(obj "cnV2Role") != "hitbox"
   )
 )
 
@@ -524,26 +525,34 @@ procedure(cnV2ResolveNoteGroup(obj)
 )
 
 ;; Resolve the selectable bboxRect inside the note's figGroup (or nil for legacy label-only notes).
-procedure(cnV2ResolveNoteBoxRect(obj)
-  prog((fg fallbackRect f otype)
+procedure(cnV2ResolveNoteHitbox(obj)
+  prog((fg legacyRect f otype role)
     fg = cnV2ResolveNoteGroup(obj)
     unless(fg
       return(nil)
     )
-    fallbackRect = nil
+    legacyRect = nil
     foreach(f car(errset(fg~>figs))
       otype = car(errset(f~>objType))
+      role = cnV2GetPropVal(f "cnV2Role")
+      when(otype == "label" && role == "hitbox"
+        return(f)
+      )
       when(otype == "rect"
-        when(cnV2GetPropVal(f "cnV2Role") == "bbox"
-          return(f)
+        when(role == "bbox"
+          legacyRect = f
         )
-        unless(fallbackRect
-          fallbackRect = f
+        unless(legacyRect
+          legacyRect = f
         )
       )
     )
-    return(fallbackRect)
+    return(legacyRect)
   )
+)
+
+procedure(cnV2ResolveNoteBoxRect(obj)
+  cnV2ResolveNoteHitbox(obj)
 )
 
 ;; True for ANY component of a cnfont_v2 note (figGroup, bboxRect, or fallbackLabel).
@@ -970,6 +979,144 @@ procedure(cnV2FallbackBBox(pt height)
 ;;   - Shows clean ASCII fallback when opened WITHOUT SKILL (schCheck => (0 0))
 ;;   - Auto-renders crisp IC25.1+ Native TrueType via geAddHilightLabel on IC25.1+
 ;;   - Auto-renders Pre-IC25.1 External TTF Vector Overlay on IC6.1/IC23.1 (or when toggled)
+procedure(cnV2CountTextLines(str)
+  let((cnt i n)
+    cnt = 1
+    n = if(stringp(str) then strlen(str) else 0)
+    for(i 1 n
+      when(substring(str i 1) == "\n"
+        cnt = cnt + 1
+      )
+    )
+    cnt
+  )
+)
+
+procedure(cnV2MakeSpaceGrid(nCols nLines)
+  let((cols lns row i rows)
+    cols = max(1 min(400 fix(nCols)))
+    lns = max(1 min(100 fix(nLines)))
+    row = ""
+    for(i 1 cols
+      row = strcat(row " ")
+    )
+    rows = nil
+    for(i 1 lns
+      rows = cons(row rows)
+    )
+    buildString(rows "\n")
+  )
+)
+
+;; 1-step exact width calibration (~0.05ms) for an invisible space-only OA hitbox label
+;; on ("text" "drawing"): zero visible pixels when unselected, natively clickable inside
+;; the text region, and triggers Cadence's exact native white selection box when selected!
+procedure(cnV2CalibrateHitboxLabel(hbLbl textStr height font styleStr justify orient targetBB)
+  prog((dbu cv pad boxW boxH rot90 spanX spanY oaFont
+        bb10 h10 newH bb2 w2 nCols bb3 w3)
+    unless(hbLbl && isCallable('dbobjectp) && dbobjectp(hbLbl)
+      return(nil)
+    )
+    cv = car(errset(hbLbl~>cellView))
+    dbu = when(cv car(errset(cv~>DBUPerUU)))
+    unless(numberp(dbu) && dbu > 0 dbu = 160.0)
+    dbu = float(dbu)
+    height = if(numberp(height) && height > 0.0 then float(height) else 0.1)
+    pad = max(0.20 * height 2.0 / dbu)
+
+    rot90 = or(orient == "R90" orient == "R270" orient == "MXR90" orient == "MYR90")
+    if(dtpr(targetBB) && length(targetBB) == 2 && dtpr(car(targetBB)) && dtpr(cadr(targetBB)) then
+      boxW = abs(float(caadr(targetBB)) - float(caar(targetBB)))
+      boxH = abs(float(cadadr(targetBB)) - float(cadar(targetBB)))
+      spanX = max(height * 0.70 ((if rot90 then boxH else boxW) - 1.8 * pad))
+      spanY = max(height * 0.90 ((if rot90 then boxW else boxH) - 1.8 * pad))
+    else
+      spanX = max(height * 0.80 float(strlen(or(textStr " "))) * height * 0.6)
+      spanY = max(height * 1.10 float(cnV2CountTextLines(textStr)) * height * 1.35)
+    )
+
+    oaFont = if(isCallable('cnV2ResolveNativeSlot) then
+               or(car(errset(cnV2ResolveNativeSlot(font styleStr))) "stick")
+             else
+               if(styleStr == "solid" then "roman" else "stick")
+             )
+
+    ; Always use 2 lines of spaces ("   \n   ") so even 1-line notes have full 2D height
+    ; (FreeType space glyph has 0 vertical ascent on a 1-line label, whereas a 2-line space
+    ; grid produces an exact full-height clickable rectangle with 0 visible pixels!).
+    errset(hbLbl~>font = oaFont)
+    errset(hbLbl~>height = height)
+    errset(hbLbl~>justify = justify)
+    errset(hbLbl~>orient = "R0")
+    errset(hbLbl~>isOverbar = nil)
+    errset(hbLbl~>isDrafted = nil)
+    errset(hbLbl~>theLabel = cnV2MakeSpaceGrid(10 2))
+
+    ; Step 1: Calibrate label height so 2-line vertical span matches exact spanY
+    bb10 = car(errset(hbLbl~>bBox))
+    h10 = when(dtpr(bb10) && length(bb10) == 2
+            abs(float(cadadr(bb10)) - float(cadar(bb10)))
+          )
+    when(numberp(h10) && h10 > 1e-5
+      newH = max(2.0 / dbu float(round((height * spanY / h10) * dbu)) / dbu)
+      errset(hbLbl~>height = newH)
+    )
+
+    ; Step 2: Calibrate space column count so horizontal span matches exact spanX (with 1-step refinement)
+    bb2 = car(errset(hbLbl~>bBox))
+    w2 = when(dtpr(bb2) && length(bb2) == 2
+           abs(float(caadr(bb2)) - float(caar(bb2)))
+         )
+    nCols = if(numberp(w2) && w2 > 1e-5 then
+              max(1 min(400 round(10.0 * spanX / w2)))
+            else
+              max(1 min(400 round(spanX / max(0.01 height * 0.5))))
+            )
+    errset(hbLbl~>theLabel = cnV2MakeSpaceGrid(nCols 2))
+    bb3 = car(errset(hbLbl~>bBox))
+    w3 = when(dtpr(bb3) && length(bb3) == 2
+           abs(float(caadr(bb3)) - float(caar(bb3)))
+         )
+    when(numberp(w3) && w3 > 1e-5 && abs(w3 - spanX) > 2.0 / dbu
+      nCols = max(1 min(400 round(float(nCols) * spanX / w3)))
+      errset(hbLbl~>theLabel = cnV2MakeSpaceGrid(nCols 2))
+    )
+
+    errset(hbLbl~>orient = orient)
+    return(car(errset(hbLbl~>bBox)))
+  )
+)
+
+procedure(cnV2CreateHitboxLabel(cv pt textStr height font styleStr justify orient targetBB)
+  prog((hbLbl oaFont)
+    unless(cv && isCallable('dbCreateLabel)
+      return(nil)
+    )
+    oaFont = if(isCallable('cnV2ResolveNativeSlot) then
+               or(car(errset(cnV2ResolveNativeSlot(font styleStr))) "stick")
+             else
+               if(styleStr == "solid" then "roman" else "stick")
+             )
+    hbLbl = car(errset(dbCreateLabel(
+      cv
+      list("text" "drawing")
+      list(float(car(pt)) float(cadr(pt)))
+      " "
+      justify
+      "R0"
+      oaFont
+      float(height)
+    )))
+    unless(hbLbl
+      return(nil)
+    )
+    errset(dbReplaceProp(hbLbl "cnV2Magic" "string" "cnfont_v2"))
+    errset(dbReplaceProp(hbLbl "cnV2Role" "string" "hitbox"))
+    cnV2CalibrateHitboxLabel(hbLbl textStr height font styleStr justify orient targetBB)
+    return(hbLbl)
+  )
+)
+
 procedure(cnV2CreateNote(cv pt text
                          @key (height 0.1) (font "sarasa-regular")
                               (style "stroke") (color "white")
@@ -1034,16 +1181,30 @@ procedure(cnV2CreateNote(cv pt text
       paddedBB = cnV2FallbackBBox(pt height)
     )
 
-    ;; Fit hidden fallbackLabel strictly inside paddedBB so fg~>bBox == bboxRect~>bBox!
-    cnV2FitFallbackLabelInBox(lbl paddedBB)
-
     fg = nil
-    when(isCallable('dbCreateRect) && isCallable('dbCreateFigGroup) && isCallable('dbAddFigToFigGroup)
-      boxLpp = cnV2ResolveBoxLpp(cv)
-      rect = car(errset(dbCreateRect(cv boxLpp paddedBB)))
+    when(isCallable('dbCreateFigGroup) && isCallable('dbAddFigToFigGroup)
+      rect = cnV2CreateHitboxLabel(cv pt textStr height font styleStr justify orient paddedBB)
+      if(rect then
+        ;; Fit hidden fallbackLabel strictly inside invisible hitboxLbl~>bBox so
+        ;; fg~>bBox == hitboxLbl~>bBox (ZERO visible border when unselected, native
+        ;; Cadence white selection highlight box when clicked/selected!).
+        let((hbBox)
+          hbBox = car(errset(rect~>bBox))
+          cnV2FitFallbackLabelInBox(lbl (if dtpr(hbBox) then hbBox else paddedBB))
+        )
+      else
+        ;; Ultimate fallback if hitbox label could not be created
+        cnV2FitFallbackLabelInBox(lbl paddedBB)
+        when(isCallable('dbCreateRect)
+          boxLpp = cnV2ResolveBoxLpp(cv)
+          rect = car(errset(dbCreateRect(cv boxLpp paddedBB)))
+          when(rect
+            errset(dbReplaceProp(rect "cnV2Magic" "string" "cnfont_v2"))
+            errset(dbReplaceProp(rect "cnV2Role" "string" "bbox"))
+          )
+        )
+      )
       when(rect
-        errset(dbReplaceProp(rect "cnV2Magic" "string" "cnfont_v2"))
-        errset(dbReplaceProp(rect "cnV2Role" "string" "bbox"))
         fgName = cnV2UniqueFigGroupName(cv "cnV2Note")
         fg = car(errset(dbCreateFigGroup(cv fgName t list(float(car(pt)) float(cadr(pt))) "R0")))
         if(fg then
@@ -1055,6 +1216,9 @@ procedure(cnV2CreateNote(cv pt text
           errset(dbDeleteObject(rect))
         )
       )
+    )
+    unless(fg
+      cnV2FitFallbackLabelInBox(lbl paddedBB)
     )
 
     cnV2RefreshAfterMutation(cv allowIpc)
@@ -1139,10 +1303,33 @@ procedure(cnV2EditNote(obj
     when(isCallable('cnV2ComputeNoteBBox)
       newBB = car(errset(cnV2ComputeNoteBBox(cv lbl allowIpc)))
       when(dtpr(newBB)
-        when(rect
-          errset(rect~>bBox = newBB)
+        let((hbBox ptCur)
+          hbBox = newBB
+          ptCur = car(errset(lbl~>xy))
+          cond(
+            (rect && car(errset(rect~>objType)) == "label"
+              when(dtpr(ptCur) errset(rect~>xy = ptCur))
+              hbBox = or(cnV2CalibrateHitboxLabel(rect newText newH newFont newStyle newJust newOrient newBB) newBB)
+            )
+            (rect && car(errset(rect~>objType)) == "rect" && fg && dtpr(ptCur)
+              ; Seamlessly upgrade legacy warm-tan bbox rect -> invisible space-only hitbox label!
+              let((newHb)
+                newHb = cnV2CreateHitboxLabel(cv ptCur newText newH newFont newStyle newJust newOrient newBB)
+                if(newHb then
+                  errset(dbAddFigToFigGroup(fg newHb))
+                  errset(dbDeleteObject(rect))
+                  hbBox = or(car(errset(newHb~>bBox)) newBB)
+                else
+                  errset(rect~>bBox = newBB)
+                )
+              )
+            )
+            (rect
+              errset(rect~>bBox = newBB)
+            )
+          )
+          cnV2FitFallbackLabelInBox(lbl hbBox)
         )
-        cnV2FitFallbackLabelInBox(lbl newBB)
       )
     )
 
@@ -1364,18 +1551,26 @@ procedure(cnV2Status(@optional (silent nil))
       "(no active schematic window)"
     )
 
-    lines = list(
-      "=== CN Note Status (Unified IC25.1+ Native TTF / Pre-IC25.1 Vector Overlay) ==="
-      sprintf(nil "Root Dir         : %s" cnV2RootDir)
-      sprintf(nil "Virtuoso         : %s" ver)
-      sprintf(nil "Render Engine    : %s -> %s" symbolToString(reqEng) symbolToString(effEng))
-      sprintf(nil "Native TTF Engine: %s" natLine)
-      sprintf(nil "Fallback LPP     : %L (alt: %L)" cnV2FallbackLpp cnV2FallbackLppAlt)
-      sprintf(nil "Select Box LPP   : %L (alt: %L)" cnV2BoxLpp cnV2BoxLppAlt)
-      sprintf(nil "Fallback Preview : %s" previewStr)
-      sprintf(nil "Registered Fonts : %s" fontLine)
-      sprintf(nil "IPC Vectorizer   : available=%L python=%s" ipcAvail pyExe)
-      sprintf(nil "Active CellView  : %s" cvDesc)
+    let((slotSum)
+      slotSum = if(isCallable('cnV2NativeSlotSummary) then car(errset(cnV2NativeSlotSummary())) else nil)
+      lines = list(
+        "=== CN Note Status (Unified IC25.1+ Native TTF / Pre-IC25.1 Vector Overlay) ==="
+        sprintf(nil "Root Dir         : %s" cnV2RootDir)
+        sprintf(nil "Virtuoso         : %s" ver)
+        sprintf(nil "Render Engine    : %s -> %s" symbolToString(reqEng) symbolToString(effEng))
+        sprintf(nil "Native TTF Engine: %s" natLine)
+      )
+      when(stringp(slotSum) && strlen(slotSum) > 0
+        lines = append(lines list(sprintf(nil "Native Font Slots: %s" slotSum)))
+      )
+      lines = append(lines list(
+        sprintf(nil "Fallback LPP     : %L (alt: %L)" cnV2FallbackLpp cnV2FallbackLppAlt)
+        sprintf(nil "Select Box LPP   : %L (alt: %L)" cnV2BoxLpp cnV2BoxLppAlt)
+        sprintf(nil "Fallback Preview : %s" previewStr)
+        sprintf(nil "Registered Fonts : %s" fontLine)
+        sprintf(nil "IPC Vectorizer   : available=%L python=%s" ipcAvail pyExe)
+        sprintf(nil "Active CellView  : %s" cvDesc)
+      ))
     )
 
     msg = buildString(lines "\n")

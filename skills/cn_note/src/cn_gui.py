@@ -248,10 +248,19 @@ def normalize_config(mode: str, raw: dict) -> dict:
         valid_colors = [c[0] for c in V2_COLOR_ITEMS]
         if color not in valid_colors:
             color = "white"
+        raw_fl = raw.get("fontLabels")
+        font_labels = {}
+        if isinstance(raw_fl, dict):
+            for k, v in raw_fl.items():
+                ks = str(k).strip()
+                vs = str(v).strip()
+                if ks and vs:
+                    font_labels[ks] = vs
         fallback = str(raw.get("fallback", DEFAULT_V2_FALLBACK) or DEFAULT_V2_FALLBACK)
         cfg.update({
             "fonts": fonts,
             "font": font,
+            "fontLabels": font_labels,
             "style": style,
             "color": color,
             "fallback": fallback,
@@ -585,8 +594,9 @@ def run_gtk_gui(cfg: dict, auto_submit_ms=None, test_text=None):
         font_cb = Gtk.ComboBoxText()
         font_list = list(cfg["fonts"])
         active_fi = 0
+        font_labels = cfg.get("fontLabels", {})
         for idx, fk in enumerate(font_list):
-            font_cb.append(fk, fk)
+            font_cb.append(fk, font_labels.get(fk, fk))
             if fk == cfg["font"]:
                 active_fi = idx
         font_cb.set_active(active_fi)
@@ -715,7 +725,7 @@ def run_gtk_gui(cfg: dict, auto_submit_ms=None, test_text=None):
                 fkey = sanitize_font_key(chosen, font_list)
                 font_list.append(fkey)
                 registered_fonts[fkey] = (fkey, chosen, 0)
-                font_cb.append(fkey, f"{fkey}  [新]")
+                font_cb.append(fkey, f"{fkey}  [New / Auto-Slot or Overlay]")
                 font_cb.set_active_id(fkey)
                 err_lbl.set_text("")
 
@@ -992,10 +1002,21 @@ def run_tk_gui(cfg: dict, auto_submit_ms=None, test_text=None):
     if mode == "v2":
         ttk.Label(grid, text="外部字体:").grid(row=row, column=0, sticky="e", padx=(0, 6), pady=4)
         font_list = list(cfg["fonts"])
-        font_var = tk.StringVar(value=cfg["font"])
+        font_labels_cfg = cfg.get("fontLabels", {})
+        font_key_to_lbl = {}
+        font_lbl_to_key = {}
+        font_display_vals = []
+        for fk in font_list:
+            disp = font_labels_cfg.get(fk, fk)
+            if disp in font_lbl_to_key:
+                disp = f"{disp} ({fk})"
+            font_key_to_lbl[fk] = disp
+            font_lbl_to_key[disp] = fk
+            font_display_vals.append(disp)
+        font_var = tk.StringVar(value=font_key_to_lbl.get(cfg["font"], cfg["font"]))
         font_sub = ttk.Frame(grid)
         font_sub.grid(row=row, column=1, columnspan=3, sticky="ew", pady=4)
-        font_cb = ttk.Combobox(font_sub, textvariable=font_var, values=font_list, state="readonly")
+        font_cb = ttk.Combobox(font_sub, textvariable=font_var, values=font_display_vals, state="readonly")
         font_cb.pack(side="left", fill="x", expand=True)
 
         def on_reg_ttf():
@@ -1012,12 +1033,16 @@ def run_tk_gui(cfg: dict, auto_submit_ms=None, test_text=None):
                 fkey = sanitize_font_key(chosen, font_list)
                 font_list.append(fkey)
                 registered_fonts[fkey] = (fkey, chosen, 0)
-                font_cb["values"] = font_list
-                font_var.set(fkey)
+                new_disp = f"{fkey}  [New / Auto-Slot or Overlay]"
+                font_key_to_lbl[fkey] = new_disp
+                font_lbl_to_key[new_disp] = fkey
+                font_display_vals.append(new_disp)
+                font_cb["values"] = list(font_display_vals)
+                font_var.set(new_disp)
                 err_var.set("")
 
         ttk.Button(font_sub, text="注册 .ttf...", command=on_reg_ttf).pack(side="right", padx=(6, 0))
-        vars_map["font"] = font_var
+        vars_map["font"] = (font_var, font_lbl_to_key)
         row += 1
 
         ttk.Label(grid, text="渲染风格:").grid(row=row, column=0, sticky="e", padx=(0, 6), pady=4)
@@ -1113,7 +1138,8 @@ def run_tk_gui(cfg: dict, auto_submit_ms=None, test_text=None):
             "lineSpacing": ls_val,
         }
         if mode == "v2":
-            sel_font = vars_map["font"].get() or cfg["font"]
+            f_v, f_m = vars_map["font"]
+            sel_font = f_m.get(f_v.get(), f_v.get() or cfg["font"])
             st_v, st_m = vars_map["style"]
             co_v, co_m = vars_map["color"]
             res.update({
@@ -1186,6 +1212,17 @@ def run_self_test() -> int:
     # Check v2 + v1 sexp formatting
     # Gracefully ignore legacy "engine" key in init JSON (global compat layer)
     assert normalize_config("v2", {"engine": "native"})["style"] == "stroke"
+    fl_cfg = normalize_config("v2", {
+        "fonts": ["sarasa-regular", "my-kaiti"],
+        "font": "my-kaiti",
+        "fontLabels": {
+            "sarasa-regular": "sarasa-regular  [Native: stick]",
+            "my-kaiti": "my-kaiti  [Vector Overlay]",
+        },
+    })
+    assert fl_cfg["font"] == "my-kaiti"
+    assert fl_cfg["fontLabels"]["sarasa-regular"] == "sarasa-regular  [Native: stick]"
+    assert fl_cfg["fontLabels"]["my-kaiti"] == "my-kaiti  [Vector Overlay]"
     s_v2 = build_result_sexp("v2", {
         "ok": True,
         "text": "中文\n测试",

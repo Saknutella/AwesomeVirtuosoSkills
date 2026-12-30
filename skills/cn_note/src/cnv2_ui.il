@@ -11,6 +11,7 @@ unless(boundp('cnV2UiPendingSpec) cnV2UiPendingSpec = nil)
 unless(boundp('cnV2UiMoveLbl) cnV2UiMoveLbl = nil)
 unless(boundp('cnV2UiLastSpec) cnV2UiLastSpec = nil)
 unless(boundp('cnV2Form) cnV2Form = nil)
+unless(boundp('cnV2SlotMgrForm) cnV2SlotMgrForm = nil)
 unless(boundp('cnV2PulldownMenu) cnV2PulldownMenu = nil)
 unless(boundp('cnV2EnableBannerMenu) cnV2EnableBannerMenu = nil)
 unless(boundp('cnV2NoteButtonEnabled) cnV2NoteButtonEnabled = t)
@@ -28,6 +29,20 @@ unless(boundp('cnV2GuiIpcCid) cnV2GuiIpcCid = nil)
 unless(boundp('cnV2GuiIpcCtx) && tablep(cnV2GuiIpcCtx)
   cnV2GuiIpcCtx = makeTable('cnV2GuiIpcCtx nil)
 )
+
+;; Live yellow cursor-following placement ghost preview state
+unless(boundp('cnV2GhostEnabled) cnV2GhostEnabled = t)
+unless(boundp('cnV2GhostActive) cnV2GhostActive = nil)
+unless(boundp('cnV2GhostWin) cnV2GhostWin = nil)
+unless(boundp('cnV2GhostCv) cnV2GhostCv = nil)
+unless(boundp('cnV2GhostHs) cnV2GhostHs = nil)
+unless(boundp('cnV2GhostObjs) cnV2GhostObjs = nil)
+unless(boundp('cnV2GhostData) cnV2GhostData = nil)
+unless(boundp('cnV2GhostLastPt) cnV2GhostLastPt = nil)
+unless(boundp('cnV2GhostCmd) cnV2GhostCmd = nil)
+unless(boundp('cnV2GhostSeq) && fixp(cnV2GhostSeq) cnV2GhostSeq = 0)
+unless(boundp('cnV2GhostTicks) && fixp(cnV2GhostTicks) cnV2GhostTicks = 0)
+unless(boundp('cnV2GhostSeenCmd) cnV2GhostSeenCmd = nil)
 
 ;; ----------------------------------------------------------------------------
 ;; GUI Availability & Choice Mapping Helpers
@@ -261,6 +276,36 @@ procedure(cnV2UiJsonStringArray(items)
   )
 )
 
+procedure(cnV2UiFontLabelForKey(fontKey)
+  let((badge)
+    badge = if(isCallable('cnV2NativeFontBadge) then
+              car(errset(cnV2NativeFontBadge(fontKey)))
+            else
+              nil
+            )
+    if(stringp(badge) && strlen(badge) > 0 then
+      sprintf(nil "%s  %s" fontKey badge)
+    else
+      fontKey
+    )
+  )
+)
+
+procedure(cnV2UiJsonFontLabels(fonts)
+  let((parts)
+    parts = nil
+    foreach(fk fonts
+      when(stringp(fk) && strlen(fk) > 0
+        parts = cons(
+          strcat(cnV2UiJsonEscapeStr(fk) ":" cnV2UiJsonEscapeStr(cnV2UiFontLabelForKey(fk)))
+          parts
+        )
+      )
+    )
+    strcat("{" buildString(reverse(parts) ",") "}")
+  )
+)
+
 procedure(cnV2UiUtf8ToHex(str)
   let((s n i b parts)
     s = if(stringp(str) then str else "")
@@ -306,6 +351,7 @@ procedure(cnV2UiBuildInitJson(action props)
       "{\"action\":" cnV2UiJsonEscapeStr(action)
       ",\"text\":" cnV2UiJsonEscapeStr(text)
       ",\"fonts\":" cnV2UiJsonStringArray(fonts)
+      ",\"fontLabels\":" cnV2UiJsonFontLabels(fonts)
       ",\"font\":" cnV2UiJsonEscapeStr(font)
       ",\"style\":" cnV2UiJsonEscapeStr(style)
       ",\"color\":" cnV2UiJsonEscapeStr(color)
@@ -429,16 +475,301 @@ procedure(cnV2GuiAlistVal(alist key @optional (defaultVal nil))
   )
 )
 
-procedure(cnV2UiStartPlaceEnterPoint()
-  if(isCallable('enterPoint) then
-    enterPoint(
-      ?prompts list("Click location to place CN Note v2 (ESC to cancel):")
-      ?doneProc "cnV2UiPlaceDoneProc"
-      ?cmdName "Place CN Note v2"
+
+;; ----------------------------------------------------------------------------
+;; Live Yellow Cursor-Following Placement Ghost Preview (10 FPS, zero flicker)
+;; ----------------------------------------------------------------------------
+
+procedure(cnV2GhostResolveWindow(@optional win)
+  prog((w schWin)
+    w = win
+    unless(w && isCallable('windowp) && windowp(w) &&
+           (!isCallable('hiIsWindowOpen) || car(errset(hiIsWindowOpen(w))))
+      w = if(isCallable('hiGetCurrentWindow) then car(errset(hiGetCurrentWindow())) else nil)
     )
-  else
-    warn("[cnfont_v2] enterPoint unavailable.\n")
-    nil
+    when(w && isCallable('cnV2IsSchematicWindow) && cnV2IsSchematicWindow(w)
+      return(w)
+    )
+    schWin = nil
+    when(isCallable('hiGetWindowList)
+      foreach(cand car(errset(hiGetWindowList()))
+        when(null(schWin) && isCallable('cnV2IsSchematicWindow) && cnV2IsSchematicWindow(cand)
+          schWin = cand
+        )
+      )
+    )
+    when(schWin
+      when(isCallable('hiSetCurrentWindow)
+        errset(hiSetCurrentWindow(schWin))
+      )
+      return(schWin)
+    )
+    return(w)
+  )
+)
+
+procedure(cnV2GhostResolveLpp(cv)
+  let((tf lpp)
+    lpp = list("device" "annotate")
+    tf = when(cv && isCallable('techGetTechFile) car(errset(techGetTechFile(cv))))
+    when(tf && isCallable('techGetLP)
+      unless(car(errset(techGetLP(tf lpp)))
+        when(car(errset(techGetLP(tf list("annotate" "drawing"))))
+          lpp = list("annotate" "drawing")
+        )
+      )
+    )
+    lpp
+  )
+)
+
+procedure(cnV2GhostSnapPt(cv pt)
+  let((dbu x y)
+    if(dtpr(pt) && numberp(car(pt)) && numberp(cadr(pt)) then
+      dbu = if(cv && isCallable('dbobjectp) && dbobjectp(cv) &&
+               numberp(car(errset(cv~>DBUPerUU))) && cv~>DBUPerUU > 0 then
+              float(cv~>DBUPerUU)
+            else
+              160.0
+            )
+      x = float(round(float(car(pt)) * dbu)) / dbu
+      y = float(round(float(cadr(pt)) * dbu)) / dbu
+      list(x y)
+    else
+      nil
+    )
+  )
+)
+
+procedure(cnV2GhostClearObjs()
+  when(listp(cnV2GhostObjs) && isCallable('geDeleteHilightObject)
+    foreach(o cnV2GhostObjs
+      when(o
+        errset(geDeleteHilightObject(o))
+      )
+    )
+  )
+  cnV2GhostObjs = nil
+  t
+)
+
+procedure(cnV2GhostDrawAt(pt)
+  prog((objs)
+    unless(cnV2GhostHs && cnV2GhostCv && cnV2GhostData && dtpr(pt)
+      return(nil)
+    )
+    when(isCallable('geIsValidHilightSet) && !car(errset(geIsValidHilightSet(cnV2GhostHs)))
+      return(nil)
+    )
+    when(isCallable('cnV2RenderGhostAt)
+      objs = car(errset(cnV2RenderGhostAt(cnV2GhostHs cnV2GhostCv cnV2GhostData pt cnV2GhostObjs)))
+      cnV2GhostObjs = if(listp(objs) then objs else nil)
+      return(cnV2GhostObjs)
+    )
+    return(nil)
+  )
+)
+
+procedure(cnV2GhostStop()
+  let((win hs isValid remObjs)
+    cnV2GhostActive = nil
+    cnV2GhostSeq = if(boundp('cnV2GhostSeq) && fixp(cnV2GhostSeq) then cnV2GhostSeq + 1 else 1)
+    win = cnV2GhostWin
+    hs = cnV2GhostHs
+
+    cnV2GhostClearObjs()
+    when(dtpr(cnV2GhostData)
+      errset(putprop(cnV2GhostData nil 'lastObjs))
+    )
+
+    when(hs
+      isValid = if(isCallable('geIsValidHilightSet) then
+                  car(errset(geIsValidHilightSet(hs)))
+                else
+                  t
+                )
+      when(isValid
+        remObjs = car(errset(hs~>objects))
+        when(listp(remObjs) && isCallable('geDeleteHilightObject)
+          foreach(o remObjs
+            when(o
+              errset(geDeleteHilightObject(o))
+            )
+          )
+        )
+        when(isCallable('geDeleteHilightSet)
+          errset(geDeleteHilightSet(hs))
+        )
+      )
+    )
+
+    cnV2GhostWin = nil
+    cnV2GhostCv = nil
+    cnV2GhostHs = nil
+    cnV2GhostObjs = nil
+    cnV2GhostData = nil
+    cnV2GhostLastPt = nil
+    cnV2GhostCmd = nil
+    cnV2GhostTicks = 0
+    cnV2GhostSeenCmd = nil
+
+    when(win && isCallable('windowp) && windowp(win) &&
+         (!isCallable('hiIsWindowOpen) || car(errset(hiIsWindowOpen(win)))) &&
+         isCallable('hiRedraw)
+      errset(hiRedraw(win))
+    )
+    t
+  )
+)
+
+procedure(cnV2GhostStart(win spec @optional (cmdName "Place CN Note v2"))
+  prog((w cv gdata lpp hs rawPt pt seq)
+    cnV2GhostStop()
+    when(boundp('cnV2GhostEnabled) && !cnV2GhostEnabled
+      return(nil)
+    )
+    unless(isCallable('hiGraphicMode) && car(errset(hiGraphicMode())) &&
+           isCallable('geCreateHilightSet) && isCallable('hiGetPoint) &&
+           isCallable('hiRegTimer) && isCallable('cnV2PrepareGhostData) &&
+           isCallable('cnV2RenderGhostAt)
+      return(nil)
+    )
+    unless(spec && stringp(spec->text) && strlen(spec->text) > 0
+      return(nil)
+    )
+    w = cnV2GhostResolveWindow(win)
+    unless(w && isCallable('windowp) && windowp(w) &&
+           (!isCallable('hiIsWindowOpen) || car(errset(hiIsWindowOpen(w))))
+      return(nil)
+    )
+    cv = nil
+    when(isCallable('geGetEditCellView)
+      cv = car(errset(geGetEditCellView(w)))
+    )
+    unless(cv && isCallable('dbobjectp) && dbobjectp(cv)
+      when(isCallable('geGetWindowCellView)
+        cv = car(errset(geGetWindowCellView(w)))
+      )
+    )
+    unless(cv && isCallable('dbobjectp) && dbobjectp(cv)
+      when(isCallable('geGetEditCellView)
+        cv = car(errset(geGetEditCellView()))
+      )
+    )
+    unless(cv && isCallable('dbobjectp) && dbobjectp(cv)
+      return(nil)
+    )
+
+    gdata = car(errset(cnV2PrepareGhostData(cv spec)))
+    unless(gdata
+      return(nil)
+    )
+
+    lpp = cnV2GhostResolveLpp(cv)
+    hs = car(errset(geCreateHilightSet(cv lpp nil)))
+    unless(hs
+      return(nil)
+    )
+    hs~>enable = t
+
+    cnV2GhostSeq = if(boundp('cnV2GhostSeq) && fixp(cnV2GhostSeq) then cnV2GhostSeq + 1 else 1)
+    seq = cnV2GhostSeq
+    cnV2GhostActive = t
+    cnV2GhostWin = w
+    cnV2GhostCv = cv
+    cnV2GhostHs = hs
+    cnV2GhostObjs = nil
+    cnV2GhostData = gdata
+    cnV2GhostLastPt = nil
+    cnV2GhostCmd = if(stringp(cmdName) && strlen(cmdName) > 0 then cmdName else nil)
+    cnV2GhostTicks = 0
+    cnV2GhostSeenCmd = nil
+
+    rawPt = car(errset(hiGetPoint(w)))
+    pt = cnV2GhostSnapPt(cv rawPt)
+    when(dtpr(pt)
+      cnV2GhostDrawAt(pt)
+      cnV2GhostLastPt = pt
+      when(isCallable('hiRedraw)
+        errset(hiRedraw(w))
+      )
+    )
+
+    errset(hiRegTimer(sprintf(nil "cnV2GhostTick(%d)" seq) 1))
+    return(t)
+  )
+)
+
+procedure(cnV2GhostTick(@optional seq)
+  prog((curCmd curCmdStr rawPt pt)
+    unless(cnV2GhostActive
+      return(nil)
+    )
+    when(fixp(seq) && seq != cnV2GhostSeq
+      return(nil)
+    )
+    unless((!boundp('cnV2Active) || cnV2Active) &&
+           cnV2GhostWin && isCallable('windowp) && windowp(cnV2GhostWin) &&
+           (!isCallable('hiIsWindowOpen) || car(errset(hiIsWindowOpen(cnV2GhostWin)))) &&
+           cnV2GhostCv && isCallable('dbobjectp) && dbobjectp(cnV2GhostCv) &&
+           cnV2GhostHs && (!isCallable('geIsValidHilightSet) || car(errset(geIsValidHilightSet(cnV2GhostHs))))
+      cnV2GhostStop()
+      return(nil)
+    )
+
+    cnV2GhostTicks = if(fixp(cnV2GhostTicks) then cnV2GhostTicks + 1 else 1)
+
+    ;; Self-stop if our enterPoint command ended (with 1-tick startup grace)
+    when(stringp(cnV2GhostCmd) && isCallable('hiGetCurrentCmd)
+      curCmd = car(errset(hiGetCurrentCmd(cnV2GhostWin)))
+      curCmdStr = cond(
+        (stringp(curCmd) curCmd)
+        (symbolp(curCmd) get_pname(curCmd))
+        (t nil)
+      )
+      if(curCmdStr == cnV2GhostCmd then
+        cnV2GhostSeenCmd = t
+      else
+        when(cnV2GhostSeenCmd || cnV2GhostTicks > 1
+          cnV2GhostStop()
+          return(nil)
+        )
+      )
+    )
+
+    rawPt = car(errset(hiGetPoint(cnV2GhostWin)))
+    pt = cnV2GhostSnapPt(cnV2GhostCv rawPt)
+    when(dtpr(pt) && !equal(pt cnV2GhostLastPt)
+      cnV2GhostDrawAt(pt)
+      cnV2GhostLastPt = pt
+      when(isCallable('hiRedraw)
+        errset(hiRedraw(cnV2GhostWin))
+      )
+    )
+
+    when(cnV2GhostActive && (!fixp(seq) || seq == cnV2GhostSeq) && isCallable('hiRegTimer)
+      errset(hiRegTimer(sprintf(nil "cnV2GhostTick(%d)" cnV2GhostSeq) 1))
+    )
+    return(t)
+  )
+)
+
+procedure(cnV2UiStartPlaceEnterPoint()
+  let((win)
+    if(isCallable('enterPoint) then
+      win = cnV2GhostResolveWindow(nil)
+      when(cnV2UiPendingSpec
+        car(errset(cnV2GhostStart(win cnV2UiPendingSpec "Place CN Note v2")))
+      )
+      enterPoint(
+        ?prompts list("Click location to place CN Note v2 (ESC to cancel):")
+        ?doneProc "cnV2UiPlaceDoneProc"
+        ?cmdName "Place CN Note v2"
+      )
+    else
+      warn("[cnfont_v2] enterPoint unavailable.\n")
+      nil
+    )
   )
 )
 
@@ -679,7 +1010,10 @@ procedure(cnV2UiReadFormSpec(form)
 
 procedure(cnV2UiPlaceDoneProc(win done pts)
   let((pt cv spec lbl)
-    if(done && listp(pts) && car(pts) && cnV2UiPendingSpec then
+    cnV2GhostStop()
+    spec = cnV2UiPendingSpec
+    cnV2UiPendingSpec = nil
+    if(done && listp(pts) && car(pts) && spec then
       pt = car(pts)
       cv = nil
       when(win && isCallable('geGetEditCellView)
@@ -688,7 +1022,6 @@ procedure(cnV2UiPlaceDoneProc(win done pts)
       unless(cv
         cv = car(errset(geGetEditCellView()))
       )
-      spec = cnV2UiPendingSpec
       cond(
         (null(cv)
           warn("[cnfont_v2] No active editable schematic cellView.\n")
@@ -739,6 +1072,7 @@ procedure(cnV2UiEditPickDoneProc(win done pts)
 
 procedure(cnV2UiMoveTargetDoneProc(win done pts)
   let((pt lbl)
+    cnV2GhostStop()
     lbl = cnV2UiMoveLbl
     cnV2UiMoveLbl = nil
     when(done && listp(pts) && car(pts) && cnV2IsV2Note(lbl)
@@ -762,6 +1096,12 @@ procedure(cnV2UiMovePickDoneProc(win done pts)
       if(hit then
         cnV2UiMoveLbl = hit
         when(isCallable('enterPoint)
+          let((mprops)
+            mprops = cnV2ReadNoteProps(hit)
+            when(mprops
+              car(errset(cnV2GhostStart(win mprops "Move CN Note v2 Target")))
+            )
+          )
           enterPoint(
             ?prompts list("Click new anchor point for CN Note v2 (ESC to cancel):")
             ?doneProc "cnV2UiMoveTargetDoneProc"
@@ -1070,6 +1410,12 @@ procedure(cnV2MoveInteractive()
     if(hit then
       cnV2UiMoveLbl = hit
       when(isCallable('enterPoint)
+        let((mprops)
+          mprops = cnV2ReadNoteProps(hit)
+          when(mprops
+            car(errset(cnV2GhostStart(nil mprops "Move CN Note v2 Target")))
+          )
+        )
         enterPoint(
           ?prompts list("Click new anchor point for selected CN Note v2 (ESC to cancel):")
           ?doneProc "cnV2UiMoveTargetDoneProc"
@@ -1162,10 +1508,261 @@ procedure(cnV2RefreshAllAction()
   )
 )
 
+procedure(cnV2UiNativeSlotOrder()
+  list("stick" "roman" "gothic" "fixed" "euroStyle" "milSpec" "script" "swedish")
+)
+
+procedure(cnV2UiSlotFieldSym(slotName)
+  stringToSymbol(strcat("cnV2Slot_" slotName))
+)
+
+procedure(cnV2UiActiveOverrideMappingStr()
+  prog((val)
+    when(isCallable('cnV2VersionAtLeast) && car(errset(cnV2VersionAtLeast(25 1))) &&
+         isCallable('envIsVal) && isCallable('envGetVal) &&
+         car(errset(envIsVal("graphic" "fontsOverrideMapping")))
+      val = car(errset(envGetVal("graphic" "fontsOverrideMapping")))
+      when(stringp(val) return(val))
+    )
+    return("")
+  )
+)
+
+procedure(cnV2UiFormatSlotTable()
+  let((assigns lines slot fk ps mapVal)
+    lines = nil
+    when(isCallable('cnV2NativeGetSlotAssignments)
+      assigns = car(errset(cnV2NativeGetSlotAssignments()))
+      when(listp(assigns) && dtpr(assigns)
+        lines = cons("" lines)
+        lines = cons("--- IC25.1+ Native TrueType OA Font Slots (8) ---" lines)
+        foreach(entry assigns
+          slot = car(entry)
+          fk = cadr(entry)
+          ps = caddr(entry)
+          if(stringp(fk) && strlen(fk) > 0 then
+            lines = cons(
+              sprintf(nil "  %-10s -> %-18s (%s)"
+                slot fk if(stringp(ps) && strlen(ps) > 0 then ps else "?"))
+              lines
+            )
+          else
+            lines = cons(sprintf(nil "  %-10s -> (unassigned)" slot) lines)
+          )
+        )
+        mapVal = cnV2UiActiveOverrideMappingStr()
+        lines = cons(
+          sprintf(nil "fontsOverrideMapping: %s" if(stringp(mapVal) && strlen(mapVal) > 0 then mapVal else "(empty)"))
+          lines
+        )
+      )
+    )
+    if(lines then buildString(reverse(lines) "\n") else "")
+  )
+)
+
 procedure(cnV2ShowStatus()
-  let((st)
+  let((st slotTbl fullMsg)
     st = cnV2Status(t)
-    cnV2UiInfoBox("CNFont v2 Status / External Fonts" st)
+    slotTbl = cnV2UiFormatSlotTable()
+    fullMsg = if(stringp(slotTbl) && strlen(slotTbl) > 0 then strcat(st "\n" slotTbl) else st)
+    cnV2UiInfoBox("CNFont v2 Status / External Fonts" fullMsg)
+  )
+)
+
+;; ----------------------------------------------------------------------------
+;; Interactive 8-Slot IC25.1+ Native TrueType Manager (fontsOverrideMapping)
+;; ----------------------------------------------------------------------------
+
+procedure(cnV2SlotMgrCollectState()
+  let((assigns assignTbl eligible choices fk)
+    assignTbl = makeTable('cnV2SlotAssignTmp nil)
+    assigns = if(isCallable('cnV2NativeGetSlotAssignments) then
+                car(errset(cnV2NativeGetSlotAssignments()))
+              else
+                nil
+              )
+    eligible = if(isCallable('cnV2NativeEligibleFonts) then
+                 car(errset(cnV2NativeEligibleFonts()))
+               else
+                 nil
+               )
+    unless(listp(eligible) eligible = nil)
+    choices = cons("(none)" copy(eligible))
+    when(listp(assigns)
+      foreach(entry assigns
+        when(listp(entry) && stringp(car(entry))
+          fk = cadr(entry)
+          when(stringp(fk) && strlen(fk) > 0
+            assignTbl[car(entry)] = fk
+            unless(member(fk choices)
+              choices = append(choices list(fk))
+            )
+          )
+        )
+      )
+    )
+    list(choices assignTbl)
+  )
+)
+
+procedure(cnV2SlotMgrRefreshFields(f)
+  prog((state choices assignTbl slot sym fld val mapStr)
+    unless(f && isCallable('hiIsForm) && hiIsForm(f)
+      return(nil)
+    )
+    state = cnV2SlotMgrCollectState()
+    choices = car(state)
+    assignTbl = cadr(state)
+    foreach(slot cnV2UiNativeSlotOrder()
+      sym = cnV2UiSlotFieldSym(slot)
+      fld = get(f sym)
+      when(fld
+        val = assignTbl[slot]
+        unless(stringp(val) && strlen(val) > 0 && member(val choices)
+          val = "(none)"
+        )
+        when(member("(none)" fld->choices)
+          errset(fld->value = "(none)")
+        )
+        errset(fld->choices = choices)
+        errset(fld->value = val)
+      )
+    )
+    when(get(f 'cnV2SlotStatusField)
+      f->cnV2SlotStatusField->value = cnV2UiRuntimeSummary()
+    )
+    when(get(f 'cnV2SlotMappingField)
+      mapStr = cnV2UiActiveOverrideMappingStr()
+      f->cnV2SlotMappingField->value = if(stringp(mapStr) && strlen(mapStr) > 0 then mapStr else "(empty)")
+    )
+    return(t)
+  )
+)
+
+procedure(cnV2SlotMgrApplyCB(form)
+  prog((pairs slot sym fld val res)
+    unless(form && isCallable('hiIsForm) && hiIsForm(form)
+      return(nil)
+    )
+    pairs = nil
+    foreach(slot cnV2UiNativeSlotOrder()
+      sym = cnV2UiSlotFieldSym(slot)
+      fld = get(form sym)
+      val = if(fld then fld->value else "(none)")
+      when(!stringp(val) || strlen(val) == 0 || val == "(none)"
+        val = nil
+      )
+      pairs = cons(list(slot val) pairs)
+    )
+    pairs = reverse(pairs)
+    if(isCallable('cnV2NativeAssignSlots) then
+      res = car(errset(cnV2NativeAssignSlots(pairs)))
+      cnV2SlotMgrRefreshFields(form)
+      when(isCallable('avsSetMenuItemText)
+        errset(avsSetMenuItemText('cnV2AvsEngine cnV2UiRenderModeMenuText()))
+      )
+      printf("[cnfont_v2] Updated Native TTF 8-slot fontsOverrideMapping: %s\n"
+        cnV2UiActiveOverrideMappingStr())
+      return(res)
+    else
+      warn("[cnfont_v2] cnV2NativeAssignSlots is unavailable.\n")
+      return(nil)
+    )
+  )
+)
+
+procedure(cnV2SlotMgrCancelCB(form)
+  t
+)
+
+procedure(cnV2SlotMgrEnsureForm()
+  prog((state choices assignTbl hintLbl fields idx y slot sym val fld statusFld mapFld mapStr)
+    unless(cnV2UiAvailable()
+      return(nil)
+    )
+    unless(boundp('cnV2SlotMgrForm) && cnV2SlotMgrForm && isCallable('hiIsForm) && hiIsForm(cnV2SlotMgrForm)
+      state = cnV2SlotMgrCollectState()
+      choices = car(state)
+      assignTbl = cadr(state)
+
+      hintLbl = hiCreateLabel(
+        ?name 'cnV2SlotHintLbl
+        ?labelText "Assign up to 8 IC25.1+ Native TTF OA slots (unmapped fonts auto-use Vector Overlay):"
+      )
+      fields = list(list(hintLbl list(10 10) list(540 24)))
+      idx = 0
+      foreach(slot cnV2UiNativeSlotOrder()
+        idx = idx + 1
+        y = 42 + (idx - 1) * 34
+        sym = cnV2UiSlotFieldSym(slot)
+        val = assignTbl[slot]
+        unless(stringp(val) && strlen(val) > 0 && member(val choices)
+          val = "(none)"
+        )
+        fld = hiCreateCyclicField(
+          ?name sym
+          ?prompt sprintf(nil "Slot %d (%s)" idx slot)
+          ?choices choices
+          ?value val
+        )
+        fields = append(fields list(list(fld list(10 y) list(540 28) 150)))
+      )
+
+      statusFld = hiCreateStringField(
+        ?name 'cnV2SlotStatusField
+        ?prompt "Render Status"
+        ?value cnV2UiRuntimeSummary()
+        ?editable nil
+      )
+      mapStr = cnV2UiActiveOverrideMappingStr()
+      mapFld = hiCreateStringField(
+        ?name 'cnV2SlotMappingField
+        ?prompt "fontsOverrideMapping"
+        ?value if(stringp(mapStr) && strlen(mapStr) > 0 then mapStr else "(empty)")
+        ?editable nil
+      )
+      fields = append(fields list(
+        list(statusFld list(10 322) list(540 28) 150)
+        list(mapFld    list(10 356) list(540 28) 150)
+      ))
+
+      cnV2SlotMgrForm = hiCreateAppForm(
+        ?name 'cnV2SlotMgrForm
+        ?formTitle "CN Note - Manage Native TTF Slots (8)"
+        ?callback list("cnV2SlotMgrApplyCB(hiGetCurrentForm())" "cnV2SlotMgrCancelCB(hiGetCurrentForm())")
+        ?buttonLayout 'OKCancelApply
+        ?dontBlock t
+        ?initialSize list(560 440)
+        ?fields fields
+      )
+    )
+    return(cnV2SlotMgrForm)
+  )
+)
+
+procedure(cnV2OpenSlotManager()
+  prog((f)
+    unless(cnV2UiAvailable()
+      warn("[cnfont_v2] GUI is unavailable (-nograph); use cnV2NativeAssignSlots().\n")
+      return(nil)
+    )
+    unless(isCallable('cnV2VersionAtLeast) && car(errset(cnV2VersionAtLeast(25 1)))
+      cnV2UiInfoBox(
+        "CN Note - Native TTF Slots (8)"
+        "IC25.1+ Native TrueType 8-slot fontsOverrideMapping requires Virtuoso IC25.1 or newer.\nOn Pre-IC25.1, all registered fonts render automatically via External TTF Vector Overlays."
+        'cnV2SlotMgrInfoBox
+      )
+      return(nil)
+    )
+    when(isCallable('cnV2NativeAutoInit) &&
+         (!isCallable('cnV2NativeIsReady) || !car(errset(cnV2NativeIsReady())))
+      car(errset(cnV2NativeAutoInit()))
+    )
+    f = cnV2SlotMgrEnsureForm()
+    unless(f return(nil))
+    cnV2SlotMgrRefreshFields(f)
+    return(hiDisplayForm(f))
   )
 )
 
@@ -1677,10 +2274,13 @@ procedure(cnV2HelpText()
     "CN Note - Automatic Compatibility Layer for Chinese Schematic Notes"
     ""
     "Universal Portable Storage + Automatic Version Adaptation:"
-    "  - Every note is stored in one portable OA format (tight figGroup box +"
-    "    fitted ASCII fallback notice, schCheck -> 0 errors, 0 warnings)."
-    "  - On IC25.1+ (when ready): automatically renders every note as crisp"
-    "    anti-aliased Native TrueType via geAddHilightLabel (read-only safe)."
+    "  - Every note is stored in one portable OA format (invisible 2D hitbox +"
+    "    fitted ASCII fallback notice, zero border when unselected, crisp native"
+    "    selection highlight when clicked, schCheck -> 0 errors, 0 warnings)."
+    "  - On IC25.1+ (when ready): renders multi-font anti-aliased Native TrueType"
+    "    across up to 8 configurable OA font slots (Manage Native TTF Slots),"
+    "    auto-falling back per-note to Vector Overlay for custom mid-session TTFs."
+    "  - Live borderless yellow cursor-following placement preview during click."
     "  - On IC6.1 / IC23.1 (or fallback): automatically renders the exact same"
     "    notes as External TTF Vector Overlays (zero DB edits)."
     "  - Live toggle anytime: Settings -> Render Mode switches all open"
@@ -1716,6 +2316,7 @@ procedure(cnV2BuildLoaderItems()
       list('submenu 'cnV2SettingsSub "Settings"
         list(
           list('cnV2AvsEngine    engLbl "cnV2CycleRenderEngine()")
+          list('cnV2AvsSlots     "Manage Native TTF Slots (8)..." "cnV2OpenSlotManager()")
           list('cnV2AvsToggleBtn btnLbl "cnV2ToggleNoteButton()")
           list('cnV2AvsToggleQ   qLbl   "cnV2ToggleQHook()")
           list('cnV2AvsNativeFrm "Native Virtuoso Form (Fallback)..." "cnV2OpenNativeForm(nil)")
