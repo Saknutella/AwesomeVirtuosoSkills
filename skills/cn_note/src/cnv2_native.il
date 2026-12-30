@@ -38,6 +38,10 @@ unless(boundp('cnV2NativePrevMapping)     cnV2NativePrevMapping = nil)
 unless(boundp('cnV2NativeFcSaved)         cnV2NativeFcSaved = nil)
 unless(boundp('cnV2NativePrevFc)          cnV2NativePrevFc = nil)
 unless(boundp('cnV2NativeDiagCache)       cnV2NativeDiagCache = nil)
+unless(boundp('cnV2SavedMaxLabelSizeEnv)  cnV2SavedMaxLabelSizeEnv = 'cnV2Unset)
+unless(boundp('cnV2SavedWinMaxLabelSize) && tablep(cnV2SavedWinMaxLabelSize)
+  cnV2SavedWinMaxLabelSize = makeTable('cnV2SavedWinMaxLabelSize 'cnV2Unset)
+)
 unless(boundp('cnV2NativePoisonedFonts)   cnV2NativePoisonedFonts = nil)
 unless(boundp('cnV2NativeStartupChecked)  cnV2NativeStartupChecked = nil)
 unless(boundp('cnV2NativeStartupPoisoned) cnV2NativeStartupPoisoned = nil)
@@ -563,9 +567,79 @@ procedure(cnV2NativeRestore()
   )
 )
 
+procedure(cnV2ApplyMaxLabelSize(@optional win)
+  prog((ciw targets cur)
+    unless(isCallable('cnV2VersionAtLeast) && car(errset(cnV2VersionAtLeast(25 1)))
+      return(nil)
+    )
+    ;; Set graphic.maxLabelSize = 0 so IC25.1+ TrueType scales 1:1 at deep zoom
+    ;; instead of clamping at 10% of screen height.
+    when(isCallable('envIsVal) && car(errset(envIsVal("graphic" "maxLabelSize")))
+      when(cnV2SavedMaxLabelSizeEnv == 'cnV2Unset
+        cur = car(errset(envGetVal("graphic" "maxLabelSize")))
+        when(fixp(cur)
+          cnV2SavedMaxLabelSizeEnv = cur
+        )
+      )
+      when(isCallable('envSetVal)
+        errset(envSetVal("graphic" "maxLabelSize" 'int 0))
+      )
+    )
+    ;; Update open schematic window(s) directly (envSetVal only applies to future windows)
+    when(isCallable('hiGraphicMode) && car(errset(hiGraphicMode()))
+      ciw = if(isCallable('hiGetCIWindow) then car(errset(hiGetCIWindow())) else nil)
+      targets = cond(
+        (win list(win))
+        (isCallable('hiGetWindowList) car(errset(hiGetWindowList())))
+        (t nil)
+      )
+      foreach(w targets
+        when(w && w != ciw && (!isCallable('windowp) || windowp(w)) &&
+             (!isCallable('cnV2IsSchematicWindow) || cnV2IsSchematicWindow(w))
+          cur = car(errset(w->maxLabelSize))
+          when(tablep(cnV2SavedWinMaxLabelSize) && cnV2SavedWinMaxLabelSize[w] == 'cnV2Unset && fixp(cur)
+            cnV2SavedWinMaxLabelSize[w] = cur
+          )
+          errset(w->maxLabelSize = 0)
+          when(isCallable('hiRedraw)
+            errset(hiRedraw(w))
+          )
+        )
+      )
+    )
+    return(t)
+  )
+)
+
+procedure(cnV2RestoreMaxLabelSize()
+  let((orig)
+    when(cnV2SavedMaxLabelSizeEnv != 'cnV2Unset &&
+         isCallable('envIsVal) && car(errset(envIsVal("graphic" "maxLabelSize")))
+      when(fixp(cnV2SavedMaxLabelSizeEnv) && isCallable('envSetVal)
+        errset(envSetVal("graphic" "maxLabelSize" 'int cnV2SavedMaxLabelSizeEnv))
+      )
+      cnV2SavedMaxLabelSizeEnv = 'cnV2Unset
+    )
+    when(tablep(cnV2SavedWinMaxLabelSize)
+      foreach(w copy(cnV2SavedWinMaxLabelSize->?)
+        orig = cnV2SavedWinMaxLabelSize[w]
+        when(w && (!isCallable('windowp) || windowp(w)) && fixp(orig)
+          errset(w->maxLabelSize = orig)
+          when(isCallable('hiRedraw)
+            errset(hiRedraw(w))
+          )
+        )
+        remove(w cnV2SavedWinMaxLabelSize)
+      )
+    )
+    t
+  )
+)
+
 procedure(cnV2NativeRestoreEnvironment()
   let((r)
     r = cnV2NativeRestore()
+    cnV2RestoreMaxLabelSize()
     when(cnV2NativeFcSaved
       if(stringp(cnV2NativePrevFc) && strlen(cnV2NativePrevFc) > 0 then
         errset(setShellEnvVar("FONTCONFIG_FILE" cnV2NativePrevFc))
@@ -603,6 +677,7 @@ procedure(cnV2NativeAutoInit()
     curMap = car(errset(envGetVal("graphic" "fontsOverrideMapping")))
     when(curEn && cnV2NativeCurrentFcSafeP() && stringp(curMap) && cnV2NativeCustomFontsInMapping(curMap)
       cnV2NativeInvalidateCache()
+      cnV2ApplyMaxLabelSize()
       return(t)
     )
 
@@ -630,6 +705,9 @@ procedure(cnV2NativeAutoInit()
     )
 
     cnV2NativeApply(mapping)
+    when(cnV2NativeIsReady()
+      cnV2ApplyMaxLabelSize()
+    )
     return(cnV2NativeIsReady())
   )
 )
@@ -726,12 +804,18 @@ procedure(cnV2NativeIsReady()
 
 ; Pure-ASCII setup guide safe for native Cadence hiDisplayAppDBox (zero & or UTF-8).
 procedure(cnV2NativeInstallGuide()
-  let((d sampleMap)
+  let((d fcPath discMap sampleMap)
     d = cnV2NativeDiagnose()
-    sampleMap = if(stringp(d->mapping) && strlen(d->mapping) > 0 then
-                  d->mapping
+    fcPath = car(errset(cnV2NativeEnsureFcConfig()))
+    discMap = if(stringp(fcPath) && isFile(fcPath) then
+                car(errset(cnV2NativeDiscoverMapping(fcPath)))
+              else
+                nil
+              )
+    sampleMap = if(stringp(discMap) && strlen(discMap) > 0 then
+                  discMap
                 else
-                  "( stick , Sarasa-UI-SC-Regular ) ( roman , Sarasa-UI-SC-Bold )"
+                  "( stick , Sarasa-UI-SC-Regular ) ( roman , Sarasa-UI-SC-Bold ) "
                 )
     buildString(list(
       "=== CN Note - IC25.1+ Native TrueType Setup Guide ==="
@@ -744,14 +828,16 @@ procedure(cnV2NativeInstallGuide()
       "  On modern Linux (RHEL9 / Fedora), variable fonts (e.g. Cantarell-VF.otf)"
       "  lack a Fontconfig postscriptname and hijack Virtuoso's FcFontMatch()."
       "  If ~/.cdsenv triggers a custom font load at startup before cn_note loads,"
-      "  Virtuoso caches that poisoned Fontconfig for the session."
+      "  Virtuoso caches that poisoned Fontconfig for the rest of the session."
       ""
-      "Zero-config automatic mode (works out of the box when ~/.cdsenv has no custom font):"
-      "  cn_note automatically generates a private fonts_no_vf.conf in /tmp,"
-      "  discovers installed single-face CJK TTF fonts, and enables Native TrueType."
+      "How to enable automatic IC25.1+ Native TrueType:"
+      "  [Method 1 - Easiest / Zero-config (Recommended)]"
+      "    Remove or comment out any stale 'graphic fontsOverride*' lines in"
+      "    ~/.cdsenv, then restart Virtuoso. cn_note automatically generates a"
+      "    private variable-font filter in /tmp, discovers full static CJK TTF"
+      "    fonts, and activates Native TrueType with 1:1 zoom scaling."
       ""
-      "Optional persistent setup (if your ~/.cdsenv already loads custom fonts):"
-      "  [Method 1 - Recommended user Fontconfig drop-in]"
+      "  [Method 2 - Keep custom ~/.cdsenv via user Fontconfig drop-in]"
       "    Create ~/.config/fontconfig/conf.d/99-virtuoso-no-vf.conf:"
       "      <?xml version=\"1.0\"?>"
       "      <!DOCTYPE fontconfig SYSTEM \"urn:fontconfig:fonts.dtd\">"
@@ -760,16 +846,17 @@ procedure(cnV2NativeInstallGuide()
       "          <patelt name=\"variable\"><bool>true</bool></patelt>"
       "        </pattern></rejectfont></selectfont>"
       "      </fontconfig>"
-      "    Then add to ~/.cdsenv (optional):"
+      "    Optional ~/.cdsenv full CJK mapping:"
       "      graphic fontsOverrideEnable boolean t"
       sprintf(nil "      graphic fontsOverrideMapping string \"%s\"" sampleMap)
+      "    Then restart Virtuoso."
       ""
-      "  [Method 2 - Runtime Fontconfig reload]"
+      "  [Method 3 - Launch with runtime Fontconfig reload]"
       "    Start Virtuoso with:  CDS_FORCE_LOAD_FONT_CONFIG=1 virtuoso"
-      "    Then run cnV2NativeAutoInit() in CIW."
+      "    Then load cn_note (or run cnV2NativeAutoInit() in CIW)."
       ""
       "Font tips:"
-      "  - Single-face TTF works best (e.g. Sarasa-UI-SC-Regular / Sarasa-UI-SC-Bold)."
+      "  - Single-face static TTF works best (e.g. Sarasa-UI-SC-Regular / Bold)."
       "  - Multi-face .ttc collections are skipped for Native mode because Virtuoso"
       "    always opens face_index=0 (JP in NotoSansCJK-Regular.ttc)."
       "  - Pre-IC25.1 Virtuoso (IC6.1 / IC23.1) automatically uses Vector Overlay."
