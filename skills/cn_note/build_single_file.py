@@ -225,9 +225,23 @@ procedure(cnV2BundleExtractPyCode()
   "import base64,os,sys,zlib; d=sys.argv[1]; pid=str(os.getpid()); [((t:=os.path.join(d,f+chr(46)+pid)), open(t,chr(119)+chr(98)).write(zlib.decompress(base64.b64decode(open(os.path.join(d,z)).read()))), os.chmod(t,493), os.replace(t,os.path.join(d,f)), os.remove(os.path.join(d,z))) for f,z in [(sys.argv[2],sys.argv[3]),(sys.argv[4],sys.argv[5])]]"
 )
 
+procedure(cnV2BundleTmpRoot()
+  let((td len)
+    td = if(isCallable('getShellEnvVar) then car(errset(getShellEnvVar("TMPDIR"))) else nil)
+    when(stringp(td) && strlen(td) > 1
+      len = strlen(td)
+      while(len > 1 && substring(td len 1) == "/"
+        td = substring(td 1 len - 1)
+        len = strlen(td)
+      )
+    )
+    if(stringp(td) && strlen(td) > 0 && isDir(td) then td else "/tmp")
+  )
+)
+
 procedure(cnV2EnsureBundledTools()
   prog((baseDir toolsDir cacheDir guiPath vecPath guiZ vecZ py cmd cid)
-    baseDir = sprintf(nil "/tmp/cn_note_%s_%s" cnV2BundleSafeUser() cnV2BundleHash())
+    baseDir = sprintf(nil "%s/cn_note_%s_%s" cnV2BundleTmpRoot() cnV2BundleSafeUser() cnV2BundleHash())
     toolsDir = strcat(baseDir "/tools")
     cacheDir = strcat(baseDir "/cache")
     guiPath = strcat(toolsDir "/cn_gui.py")
@@ -236,13 +250,13 @@ procedure(cnV2EnsureBundledTools()
     cnV2ToolsDir = toolsDir
     cnV2CacheDir = cacheDir
 
+    when(isDir(baseDir) && isDir(toolsDir) && isDir(cacheDir) && isFile(guiPath) && isFile(vecPath)
+      return(t)
+    )
+
     unless(isDir(baseDir)  errset(createDir(baseDir)))
     unless(isDir(toolsDir) errset(createDir(toolsDir)))
     unless(isDir(cacheDir) errset(createDir(cacheDir)))
-
-    when(isFile(guiPath) && isFile(vecPath)
-      return(t)
-    )
 
     guiZ = strcat(toolsDir "/cn_gui.z64")
     vecZ = strcat(toolsDir "/ttf_vectorize.z64")

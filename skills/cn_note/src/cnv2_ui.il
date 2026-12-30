@@ -318,10 +318,21 @@ procedure(cnV2UiBuildInitJson(action props)
 ;; ----------------------------------------------------------------------------
 
 procedure(cnV2GuiScriptPath()
-  if(isCallable('cnV2GetToolsDir) then
-    strcat(cnV2GetToolsDir() "/cn_gui.py")
-  else
-    strcat(cnV2RootDir "/tools/cn_gui.py")
+  let((p)
+    p = if(isCallable('cnV2GetToolsDir) then
+      strcat(cnV2GetToolsDir() "/cn_gui.py")
+    else
+      strcat(cnV2RootDir "/tools/cn_gui.py")
+    )
+    when(!isFile(p) && isCallable('cnV2EnsureBundledTools)
+      car(errset(cnV2EnsureBundledTools()))
+      p = if(isCallable('cnV2GetToolsDir) then
+        strcat(cnV2GetToolsDir() "/cn_gui.py")
+      else
+        strcat(cnV2RootDir "/tools/cn_gui.py")
+      )
+    )
+    p
   )
 )
 

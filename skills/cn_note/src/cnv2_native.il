@@ -301,16 +301,23 @@ procedure(cnV2NativeRedrawOpenWindows()
 ; (falling back to /tmp/cn_note_<user>_fc/ if tools dir is read-only).
 ; Never touches ~/.config/fontconfig/ or ~/.cdsenv.
 procedure(cnV2NativeEnsureFcConfig()
-  prog((toolsDir dir userName fcPath port xml)
+  prog((toolsDir dir userName fcPath port xml tmpRoot)
     toolsDir = if(isCallable('cnV2GetToolsDir) then cnV2GetToolsDir() else "")
+    when(stringp(toolsDir) && strlen(toolsDir) > 0 && !isDir(toolsDir) && isCallable('cnV2EnsureBundledTools)
+      car(errset(cnV2EnsureBundledTools()))
+      toolsDir = if(isCallable('cnV2GetToolsDir) then cnV2GetToolsDir() else "")
+    )
     ; Write inside toolsDir ONLY when already under /tmp (bundled single-file mode);
     ; otherwise use /tmp/cn_note_<user>_fc so source checkouts stay 100% clean.
-    if(stringp(toolsDir) && strncmp(toolsDir "/tmp/" 5) == 0 && isDir(toolsDir) then
+    tmpRoot = if(isCallable('cnV2BundleTmpRoot) then cnV2BundleTmpRoot() else "/tmp")
+    if(stringp(toolsDir) &&
+       (strncmp(toolsDir "/tmp/" 5) == 0 || strncmp(toolsDir strcat(tmpRoot "/") strlen(tmpRoot) + 1) == 0) &&
+       isDir(toolsDir) then
       dir = toolsDir
     else
       userName = car(errset(getShellEnvVar("USER")))
       unless(stringp(userName) && strlen(userName) > 0 userName = "user")
-      dir = sprintf(nil "/tmp/cn_note_%s_fc" userName)
+      dir = sprintf(nil "%s/cn_note_%s_fc" tmpRoot userName)
       unless(isDir(dir)
         errset(createDir(dir))
       )

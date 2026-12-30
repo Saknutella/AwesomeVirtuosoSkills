@@ -552,7 +552,14 @@ procedure(cnV2FindPython()
 )
 
 procedure(cnV2IpcScriptPath()
-  strcat(cnV2GetToolsDir() "/ttf_vectorize.py")
+  let((p)
+    p = strcat(cnV2GetToolsDir() "/ttf_vectorize.py")
+    when(!isFile(p) && isCallable('cnV2EnsureBundledTools)
+      car(errset(cnV2EnsureBundledTools()))
+      p = strcat(cnV2GetToolsDir() "/ttf_vectorize.py")
+    )
+    p
+  )
 )
 
 procedure(cnV2IpcAvailable()
