@@ -55,7 +55,7 @@ load("/path/to/AwesomeVirtuosoSkills/skills/property_plus/property_plus.il")
 
 ### 2. 传统 2D `q` 属性窗口自适应拉伸重排（告别右侧大片空白）
 - **根因解决**：Virtuoso 原生 `Edit Object Properties`（`schObjPropForm`）是早期无 `fieldAttachments` 的绝对坐标 `twoDForm`（硬编码 `488px`/`518px` 宽度），直接拉宽窗口时右侧全是空白灰区、长表达式/文件路径依然挤在窄框里。
-- **实时弹性重排（`Auto-Reflow 'q' on Resize [ON]`，默认开启）**：拉宽 `q` 窗口时自动等宽拉伸各分组框、CDF 参数输入框、User Property 的 Master/Local 双列（50/50 平分）、Note Text 多行文本框、文件路径框、导线 Net Name/Point List 及 System 引脚列表，同时把 `Display` 列和 `Property+` 按钮平滑贴齐右边缘；切换 `Show: system / user / CDF` 或切选对象时自动跟踪纵坐标，关闭窗口即自动停表（零后台开销）。
+- **比例均衡 + 单帧原子弹性重排（`Auto-Reflow 'q' on Resize [ON]`，默认开启）**：拉宽 `q` 窗口时按黄金比例同步扩展左侧描述文字与右侧输入框（CDF 区约 40%/60%、Basic/User Property 区约 30%/70% 且 Master/Local 50/50 均分、Note Text 约 18%/82%，文本/下拉/单选全行对齐同一纵轴），并把 `Display` 列与 `Property+` 按钮贴齐右缘；底层采用预编译 `O(N)` 计划 + `hiSetFormBlock`/`hiUpdateFormBlock` + `hiOffsetFields` 实现**单帧原子刷新**（彻底消除逐行扫描感），并在 100+ 字段大表单拖拽时自动顺滑跟手、停手即一帧落定，关窗即停表（0% 闲置开销）。
 
 ### 3. 全场景工程兼容性与安全保障
 - **同类型多选批量应用与 `Apply To` 双向同步**：
