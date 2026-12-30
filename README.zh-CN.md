@@ -8,8 +8,8 @@
 
 ## 工具列表
 
-<details>
-<summary><strong>Schematic</strong> &nbsp;<code>1</code></summary>
+<details open>
+<summary><strong>Schematic</strong> &nbsp;<code>2</code></summary>
 
 <br>
 
@@ -29,6 +29,19 @@
       <code>analogLib/vpwl</code> &amp; <code>vpwlf</code> 统一可视化波形编辑器——支持 50 点内联 CDF 与无点数上限 <code>.pwl</code> 文件双模式，完整覆盖 14 项 Spectre 参数、7 类模拟 IC 预设与 <code>?</code> 悬停帮助，并与原生 Raw CDF 无缝双向切换。<br><br>
       <a href="skills/vpwl_visual_editor/README.zh-CN.md">详细文档</a> &middot;
       <a href="skills/vpwl_visual_editor/vpwl_visual_editor.il"><code>vpwl_visual_editor.il</code></a>
+    </td>
+  </tr>
+  <tr>
+    <td width="340" align="center">
+      <a href="skills/cn_note/README.zh-CN.md">
+        <img src="skills/cn_note/assets/cn_note_overview.png" width="320" alt="CN Note">
+      </a>
+    </td>
+    <td valign="top">
+      <b><a href="skills/cn_note/README.zh-CN.md">CN Note</a></b> &nbsp;<img src="https://img.shields.io/badge/tested%20on-IC%2025.1-2ea44f?style=flat" alt="tested on IC 25.1" align="absmiddle"><br><br>
+      兼容 IC6.1 / IC23.1 / IC25.1+ 的纯 SKILL 外置 TTF 原理图中文注释插件——支持原生 <code>Shift+N</code>/<code>N</code> 表单一键跳转、可选边框配合原生 <code>q</code>/<code>m</code>/<code>c</code>/<code>Del</code>/<code>u</code> 操作、真 UTF-8 GTK3/Tkinter 编辑器、系统字体自动发现，未加载插件时自动显示零报错 ASCII 回退提示。<br><br>
+      <a href="skills/cn_note/README.zh-CN.md">详细文档</a> &middot;
+      <a href="skills/cn_note/cn_note.il"><code>cn_note.il</code></a>
     </td>
   </tr>
 </table>
@@ -66,10 +79,20 @@
 
 ## 快速使用
 
-在 Virtuoso CIW 或 `~/.cdsinit` 中直接 `load()` 单个 `.il` 文件，或用 [`loader.il`](loader.il) 一行加载全部已启用工具：
+在 Virtuoso CIW 或 `~/.cdsinit` 中通过统一加载器 [`loader.il`](loader.il) 一行管理全部工具（也可单独 `load()` 任意单文件 `.il`）：
 ```lisp
 load("/path/to/AwesomeVirtuosoSkills/loader.il")
 ```
+
+### 统一加载器 `loader.il` 特性
+- **单一顶栏菜单（`AwesomeSkills`）**：所有已启用插件统一收纳至一个分层下拉菜单（插入在 `Help` 之前，完整保留 `Calibre` 与 PDK 菜单），避免占满原理图菜单栏。
+- **实时启停管理（`Manage Skills ▸`）**：支持在会话中随时一键切换单个插件的 `[ON]` / `[OFF]` 状态，也可在加载前预设默认禁用的插件：
+  ```lisp
+  avsDisabledSkills = '(cn_note)
+  load("/path/to/AwesomeVirtuosoSkills/loader.il")
+  ```
+- **共享 `<Key>q` 快捷键调度**：多插件（`CN Note`、`VPWL Visual Editor` 等）按任意顺序加载或禁停均可安全共享 `q` 快捷键，未命中时自动透传给原生属性编辑。
+- **原生 Help / About 弹窗**：点击 `About AwesomeSkills (Help)...` 或各插件内的 `Help / About...` 即可弹出 Cadence 原生快捷键速查卡；执行 `avsUninstall()` 可一键无痕还原。
 
 ---
 

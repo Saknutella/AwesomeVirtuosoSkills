@@ -8,8 +8,8 @@
 
 ## Skills
 
-<details>
-<summary><strong>Schematic</strong> &nbsp;<code>1</code></summary>
+<details open>
+<summary><strong>Schematic</strong> &nbsp;<code>2</code></summary>
 
 <br>
 
@@ -29,6 +29,19 @@
       Interactive visual waveform editor for <code>analogLib/vpwl</code> &amp; <code>vpwlf</code> — click/drag curves with auto <code>tvpairs</code> or unlimited <code>.pwl</code> files, 14 Spectre modifiers, 7 parametric analog presets, inline <code>?</code> helpdocs, and seamless Raw CDF switching.<br><br>
       <a href="skills/vpwl_visual_editor/README.md">Docs</a> &middot;
       <a href="skills/vpwl_visual_editor/vpwl_visual_editor.il"><code>vpwl_visual_editor.il</code></a>
+    </td>
+  </tr>
+  <tr>
+    <td width="340" align="center">
+      <a href="skills/cn_note/README.md">
+        <img src="skills/cn_note/assets/cn_note_overview.png" width="320" alt="CN Note">
+      </a>
+    </td>
+    <td valign="top">
+      <b><a href="skills/cn_note/README.md">CN Note</a></b> &nbsp;<img src="https://img.shields.io/badge/tested%20on-IC%2025.1-2ea44f?style=flat" alt="tested on IC 25.1" align="absmiddle"><br><br>
+      Pre-IC25.1 compatible pure-SKILL external TTF Chinese schematic annotation plugin — native <code>Shift+N</code>/<code>N</code> jump button, selectable bounding boxes with native <code>q</code>/<code>m</code>/<code>c</code>/<code>Del</code>/<code>u</code>, UTF-8 GTK3/Tkinter editor, dynamic CJK font discovery, and <code>schCheck</code>-clean ASCII fallback notices when loaded without SKILL.<br><br>
+      <a href="skills/cn_note/README.md">Docs</a> &middot;
+      <a href="skills/cn_note/cn_note.il"><code>cn_note.il</code></a>
     </td>
   </tr>
 </table>
@@ -66,10 +79,20 @@
 
 ## Quick Start
 
-Load any standalone `.il` directly in Virtuoso CIW or `~/.cdsinit`, or load all enabled plugins via [`loader.il`](loader.il):
+Load the unified collection manager [`loader.il`](loader.il) in Virtuoso CIW or `~/.cdsinit` (or `load()` any single standalone `.il` directly):
 ```lisp
 load("/path/to/AwesomeVirtuosoSkills/loader.il")
 ```
+
+### Unified `loader.il` Features
+- **Single Top-Bar Menu (`AwesomeSkills`)**: Docks all enabled plugins into one clean hierarchical pulldown menu (inserted before `Help`, preserving `Calibre` and PDK menus) instead of cluttering the schematic menu bar.
+- **Live Enable / Disable (`Manage Skills ▸`)**: Toggle any plugin `[ON]` / `[OFF]` live in-session, or pre-disable specific skills before loading:
+  ```lisp
+  avsDisabledSkills = '(cn_note)
+  load("/path/to/AwesomeVirtuosoSkills/loader.il")
+  ```
+- **Shared `<Key>q` Dispatcher**: Coordinates `q` interception cleanly across multiple plugins (`CN Note`, `VPWL Visual Editor`, and future tools) in any load/disable order while passing through to stock `Edit Object Properties`.
+- **Built-in Native Help Popups**: Open `About AwesomeSkills (Help)...` or any skill's `Help / About...` for concise native Cadence dialog quick-reference cards, or run `avsUninstall()` to restore the stock UI cleanly.
 
 ---
 

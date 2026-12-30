@@ -1255,6 +1255,13 @@ let((selfPath parts dir entry rec enabledCnt)
       'defaultEnabled t
       'description    "Interactive waveform editor for analogLib/vpwl and vpwlf"
     )
+    list(nil
+      'id             'cn_note
+      'label          "CN Note"
+      'path           "skills/cn_note/cn_note.il"
+      'defaultEnabled t
+      'description    "Pre-IC25.1 pure-SKILL external TTF Chinese annotation plugin"
+    )
   )
 
   avsUnifiedMenuActive = t
