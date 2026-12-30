@@ -726,61 +726,163 @@ procedure(vpwlVisEditPropOrVisual()
    vpwlVisCallOrigQ())))
 
 ;; 9. Menu, Triggers & Bindkeys (Calibre-preserving; AwesomeSkills-aware)
+procedure(vpwlVisSetStandaloneItemText(sym lbl)
+ let((items)
+  when(!vpwlVisState->useAvsMenu && boundp('vpwlVisMenu) && vpwlVisMenu &&
+       isCallable('hiGetMenuItems) && isCallable('hiSetMenuItemText)
+   items = car(errset(hiGetMenuItems(vpwlVisMenu)))
+   when(listp(items) && member(sym items)
+    errset(hiSetMenuItemText(vpwlVisMenu sym lbl))))) t)
+
 procedure(vpwlVisSyncQ()
  let((lbl)
-  lbl = if(vpwlVisInterceptQ then "Toggle 'q' Interception for vpwl/vpwlf [ON]"
-   else "Toggle 'q' Interception for vpwl/vpwlf [OFF]")
-  when(boundp('vpwlVisMenu) && vpwlVisMenu && isCallable('hiSetMenuItemText)
-   errset(hiSetMenuItemText(vpwlVisMenu 'vpwlVisItemToggleQ lbl)))
+  lbl = if(vpwlVisInterceptQ then "Toggle 'q' Interception [ON]"
+   else "Toggle 'q' Interception [OFF]")
+  vpwlVisSetStandaloneItemText('vpwlVisItemToggleQ lbl)
   when(isCallable('avsSetMenuItemText)
    errset(avsSetMenuItemText('vpwlVisItemToggleQ lbl)))
   lbl))
+
+procedure(vpwlVisThemeModeStr()
+ let((ov)
+  ov = boundp('vpwlVisThemeOverride) && vpwlVisThemeFromStr(vpwlVisThemeOverride)
+  cond((ov == "dark" "Dark") (ov == "light" "Light") (t "Auto"))))
+
+procedure(vpwlVisSyncThemeLbl()
+ let((lbl)
+  lbl = sprintf(nil "Theme Mode [%s]" vpwlVisThemeModeStr())
+  vpwlVisSetStandaloneItemText('vpwlVisItemTheme lbl)
+  when(isCallable('avsSetMenuItemText)
+   errset(avsSetMenuItemText('vpwlVisItemTheme lbl)))
+  lbl))
+
+procedure(vpwlVisCycleTheme()
+ let((cur nxt)
+  cur = boundp('vpwlVisThemeOverride) && vpwlVisThemeFromStr(vpwlVisThemeOverride)
+  nxt = cond((cur == "dark" "light") (cur == "light" nil) (t "dark"))
+  vpwlVisThemeOverride = nxt
+  vpwlVisSyncThemeLbl()
+  vpwlVisSendTheme()
+  printf("VPWL Visual Editor: theme mode set to %s (effective: %s).\n"
+   vpwlVisThemeModeStr() vpwlVisDetectTheme())
+  nxt))
+
+procedure(vpwlVisRefresh()
+ let((s)
+  s = vpwlVisState
+  vpwlVisInstallCdfHook()
+  when(s->useAvsQ && isCallable('avsRegisterQHandler)
+   errset(avsRegisterQHandler('vpwl_visual_editor 'vpwlVisHandleQ 50)))
+  vpwlVisSyncQ()
+  vpwlVisSyncThemeLbl()
+  vpwlVisSendTheme()
+  printf("VPWL Visual Editor: hooks refreshed and theme synced (%s).\n" vpwlVisDetectTheme())
+  t))
 
 procedure(vpwlVisHelpText()
  buildString(
   list(
    "VPWL Visual Editor (v3.0)"
    ""
-   "Interactive graphical waveform editor for analogLib/vpwl (inline CDF)"
-   "and analogLib/vpwlf (unlimited external .pwl files) with 14 Spectre"
-   "modifiers, parametric presets, and inline ? hover help."
+   "Interactive waveform editor for analogLib/vpwl (up to 50 inline CDF"
+   "pairs) and analogLib/vpwlf (unlimited external .pwl files) with all"
+   "14 Spectre PWL modifiers, 7 parametric presets, and ? hover help."
    ""
-   "How to Use:"
+   "Native Cadence Workflow:"
    "  - Select any vpwl or vpwlf instance and press 'q' to open visually."
-   "  - Click 'Raw CDF...' inside the editor or 'Visual PWL Editor...' in"
-   "    Edit Object Properties to switch seamlessly between both views."
-   "  - Toggle 'q' interception or disable anytime under Settings."
-   "  - Pressing 'q' on all other objects runs stock Edit Object Properties."
+   "  - Click 'Raw CDF...' in the editor or 'Visual PWL Editor...' in"
+   "    Edit Object Properties to switch in-place with zero drift."
+   "  - Pressing 'q' on any other object runs stock Edit Object Properties."
+   ""
+   "Menu Controls (Non-Native Settings):"
+   "  - Refresh Hooks / Sync Theme: re-sync CDF button hooks and theme."
+   "  - Settings: toggle 'q' interception, override Dark/Light theme,"
+   "    view plugin status, or disable this skill cleanly."
   )
   "\n"))
 
+procedure(vpwlVisShowHelp()
+ let((txt)
+  txt = vpwlVisHelpText()
+  if(isCallable('hiGraphicMode) && car(errset(hiGraphicMode())) && isCallable('hiDisplayAppDBox) then
+   errset(hiDisplayAppDBox(
+    ?name         'vpwlVisHelpBox
+    ?dboxBanner   "About VPWL Visual Editor"
+    ?dboxText     txt
+    ?dialogType   if(boundp('hicInformationDialog) then hicInformationDialog else 3)
+    ?dialogStyle  'modeless
+    ?buttonLayout 'Close))
+  else
+   printf("%s\n" txt))
+  t))
+
+procedure(vpwlVisStatusText()
+ let((s cid alive modeStr)
+  s = vpwlVisState cid = s->cid
+  alive = if(cid && car(errset(ipcIsAliveProcess(cid))) then "Running" else "Closed")
+  modeStr = if(s->useAvsMenu then "AwesomeSkills Unified Loader" else "Standalone")
+  buildString(
+   list(
+    "VPWL Visual Editor Status (v3.0)"
+    ""
+    sprintf(nil "Menu Mode       : %s" modeStr)
+    sprintf(nil "Enabled         : %s" if(s->installed then "ON" else "OFF"))
+    sprintf(nil "'q' Interception: %s" if(vpwlVisInterceptQ then "ON" else "OFF"))
+    sprintf(nil "Theme Mode      : %s (effective: %s)" vpwlVisThemeModeStr() vpwlVisDetectTheme())
+    sprintf(nil "Raw CDF Hook    : %s" if(s->cdfHookSaved then "Installed (vpwl / vpwlf)" else "Off"))
+    sprintf(nil "GUI Process     : %s" alive)
+   )
+   "\n")))
+
+procedure(vpwlVisShowStatus()
+ let((txt)
+  txt = vpwlVisStatusText()
+  printf("%s\n" txt)
+  when(isCallable('hiGraphicMode) && car(errset(hiGraphicMode())) && isCallable('hiDisplayAppDBox)
+   errset(hiDisplayAppDBox(
+    ?name         'vpwlVisStatusBox
+    ?dboxBanner   "VPWL Visual Editor Status"
+    ?dboxText     txt
+    ?dialogType   if(boundp('hicInformationDialog) then hicInformationDialog else 3)
+    ?dialogStyle  'modeless
+    ?buttonLayout 'Close)))
+  t))
+
 procedure(vpwlVisUnifiedMenuItems()
  list(
-  list('vpwlVisItemOpen "Open Visual Editor for Selected vpwl/vpwlf" "vpwlVisOpenSelected()")
-  list('vpwlVisItemRawCdf "Standard Edit Object Properties (Raw CDF)" "vpwlVisOpenRawCDF()")
+  list('vpwlVisItemRefresh "Refresh Hooks / Sync Theme" "vpwlVisRefresh()")
   'sep
   list('submenu 'vpwlVisSettingsSub "Settings"
    list(
     list('vpwlVisItemToggleQ vpwlVisSyncQ() "vpwlVisToggleInterceptQ()")
+    list('vpwlVisItemTheme   vpwlVisSyncThemeLbl() "vpwlVisCycleTheme()")
+    list('vpwlVisItemStatus  "Status..." "vpwlVisShowStatus()")
     'sep
-    list('vpwlVisItemDisable "Disable VPWL Visual Editor" "avsDefer(\"avsDisableSkill('vpwl_visual_editor)\")")))))
+    list('vpwlVisItemDisable "Disable This Skill" "avsDefer(\"avsDisableSkill('vpwl_visual_editor)\")")))))
 
 procedure(vpwlVisEnsureMenu()
- when(isCallable('hiCreatePulldownMenu) && isCallable('hiCreateMenuItem)
-  unless(boundp('vpwlVisMenu) && vpwlVisMenu
-   hiCreatePulldownMenu('vpwlVisMenu "VPWL Editor"
-    mapcar(lambda((x)
-      if(cdr(x) then hiCreateMenuItem(?name car(x) ?itemText cadr(x) ?callback caddr(x))
-      else hiCreateSeparatorMenuItem(?name car(x))))
-     list('(vpwlVisItemOpen "Open Visual Editor for Selected vpwl/vpwlf" "vpwlVisOpenSelected()")
-          '(vpwlVisItemRawCdf "Standard Edit Object Properties (q)" "vpwlVisOpenRawCDF()")
-          '(vpwlVisSep1)
-          list('vpwlVisItemToggleQ vpwlVisSyncQ() "vpwlVisToggleInterceptQ()")
-          '(vpwlVisSep2)
-          '(vpwlVisItemUninstall "Uninstall VPWL Visual Editor" "vpwlVisUninstall()")))))
-  when(boundp('vpwlVisMenu) && vpwlVisMenu && isCallable('hiSetMenuItemText)
-   errset(hiSetMenuItemText(vpwlVisMenu 'vpwlVisItemOpen "Open Visual Editor for Selected vpwl/vpwlf"))))
+ let((oldItems)
+  when(isCallable('hiCreatePulldownMenu) && isCallable('hiCreateMenuItem)
+   oldItems = when(boundp('vpwlVisMenu) && vpwlVisMenu && isCallable('hiGetMenuItems)
+    car(errset(hiGetMenuItems(vpwlVisMenu))))
+   when(boundp('vpwlVisMenu) && vpwlVisMenu && !member('vpwlVisItemRefresh oldItems)
+    vpwlVisRemoveStandaloneMenu()
+    vpwlVisMenu = nil)
+   unless(boundp('vpwlVisMenu) && vpwlVisMenu
+    hiCreatePulldownMenu('vpwlVisMenu "VPWL Editor"
+     mapcar(lambda((x)
+       if(cdr(x) then hiCreateMenuItem(?name car(x) ?itemText cadr(x) ?callback caddr(x))
+       else hiCreateSeparatorMenuItem(?name car(x))))
+      list('(vpwlVisItemRefresh "Refresh Hooks / Sync Theme" "vpwlVisRefresh()")
+           '(vpwlVisSep1)
+           list('vpwlVisItemToggleQ vpwlVisSyncQ() "vpwlVisToggleInterceptQ()")
+           list('vpwlVisItemTheme   vpwlVisSyncThemeLbl() "vpwlVisCycleTheme()")
+           '(vpwlVisItemStatus "Status..." "vpwlVisShowStatus()")
+           '(vpwlVisSep2)
+           '(vpwlVisItemHelp "Help / About..." "vpwlVisShowHelp()")
+           '(vpwlVisItemUninstall "Uninstall VPWL Visual Editor" "vpwlVisUninstall()")))))))
  vpwlVisSyncQ()
+ vpwlVisSyncThemeLbl()
  if(boundp('vpwlVisMenu) then vpwlVisMenu else nil))
 
 procedure(vpwlVisSetInterceptQ(flag)
@@ -852,6 +954,7 @@ procedure(vpwlVisInstall()
     'enableFn    'vpwlVisEnable
     'disableFn   'vpwlVisDisable
     'helpText    vpwlVisHelpText()
+    'viewTypes   list("schematic" "schematicSymbol")
     'enabled     t))
   else
    s->useAvsMenu = nil

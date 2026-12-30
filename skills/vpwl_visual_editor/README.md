@@ -14,12 +14,17 @@ A **single-file, drop-in** unified visual waveform editor for Cadence Virtuoso's
 
 ## Quick Start
 
-Load in Virtuoso CIW (or add to `~/.cdsinit`):
+Load via the unified **`AwesomeVirtuosoSkills`** loader (recommended — docks into **`AwesomeSkills → VPWL Visual Editor`** alongside other plugins), or load standalone in Virtuoso CIW / `~/.cdsinit`:
 ```lisp
+;; Unified loader (recommended)
+load("/path/to/AwesomeVirtuosoSkills/loader.il")
+
+;; Or standalone single-file load
 load("/path/to/AwesomeVirtuosoSkills/skills/vpwl_visual_editor/vpwl_visual_editor.il")
 ```
 
-- **Open**: Select any `analogLib/vpwl` **or** `analogLib/vpwlf` instance in a schematic and press **`q`**, or use the top **`VPWL Editor`** menu (appended non-destructively alongside Calibre; pressing `q` on other objects still invokes stock `Edit Object Properties`).
+- **Open**: Select any `analogLib/vpwl` **or** `analogLib/vpwlf` instance in a schematic and press **`q`** (pressing `q` on all other objects still invokes stock `Edit Object Properties` or other skills via the shared `<Key>q` dispatcher).
+- **Minimalist Menu (`AwesomeSkills → VPWL Visual Editor`)**: Keeps only non-native controls — **`Refresh Hooks / Sync Theme`**, **`Settings`** (`Toggle 'q' Interception [ON/OFF]`, `Theme Mode [Auto / Dark / Light]`, `Status...`, `Disable This Skill`), and Cadence native **`Help / About...`** dialog (`hiDisplayAppDBox`).
 - **Bidirectional Raw CDF Switching**:
   - Click **`Raw CDF...`** at the top-right of the Visual Editor → validates, auto-applies (writing CDF props and/or `.pwl` file), closes the visual window, and opens stock `Edit Object Properties` at the **exact same screen position**.
   - Click **`Visual PWL Editor...`** injected at the top-right of `Edit Object Properties` (supported on both `vpwl` and `vpwlf`) → auto-applies and closes the stock form, then reopens the Visual Editor in-place (100% in-memory injection; never touches `data.dm` on disk).

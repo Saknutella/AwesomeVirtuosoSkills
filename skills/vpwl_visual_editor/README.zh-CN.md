@@ -14,12 +14,17 @@
 
 ## 快速开始
 
-在 Virtuoso CIW 中执行（或写入 `~/.cdsinit`）：
+推荐通过统一加载器 **`AwesomeVirtuosoSkills/loader.il`** 加载（自动接入顶栏 **`AwesomeSkills → VPWL Visual Editor`**），也支持单文件独立加载：
 ```lisp
+;; 统一加载器（推荐）
+load("/path/to/AwesomeVirtuosoSkills/loader.il")
+
+;; 或单文件独立加载
 load("/path/to/AwesomeVirtuosoSkills/skills/vpwl_visual_editor/vpwl_visual_editor.il")
 ```
 
-- **打开**：在原理图中选中 `analogLib/vpwl` **或** `analogLib/vpwlf` 实例并按 **`q`**，或点击原理图顶部菜单 **`VPWL Editor`**（非破坏性追加，不影响 Calibre 等现有菜单；其他器件按 `q` 仍走原生 `Edit Object Properties`）。
+- **打开**：在原理图中选中 `analogLib/vpwl` **或** `analogLib/vpwlf` 实例并按 **`q`**（其他器件按 `q` 自动通过共享 `<Key>q` 分发器交由原生 `Edit Object Properties` 或其他插件处理）。
+- **极简菜单（`AwesomeSkills → VPWL Visual Editor`）**：仅保留无法被原生操作替代的项——**`Refresh Hooks / Sync Theme`**、**`Settings`** 二级菜单（`Toggle 'q' Interception [ON/OFF]`、`Theme Mode [Auto / Dark / Light]`、`Status...`、`Disable This Skill`）与 Cadence 原生 **`Help / About...`** 弹窗（`hiDisplayAppDBox`）。
 - **与原生 Raw CDF 双向切换**：
   - 点击可视化窗口右上角 **`Raw CDF...`** → 自动校验并 `Apply`（同步写入 CDF 属性与/或 `.pwl` 文件）后关闭当前窗口，在**同一屏幕位置**打开原生 `Edit Object Properties`；
   - 点击原生 `Edit Object Properties` 右上角注入的 **`Visual PWL Editor...`**（`vpwl` 与 `vpwlf` 均支持）→ 自动 `Apply` 并关闭原生表单，在**同一屏幕位置**切回可视化窗口（纯内存注入，不修改磁盘 `data.dm`）。
