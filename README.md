@@ -39,7 +39,7 @@
     </td>
     <td valign="top">
       <b><a href="skills/cn_note/README.md">CN Note</a></b> &nbsp;<img src="https://img.shields.io/badge/compat-IC%206.1%2B%20%2F%2023.1%20%2F%2025.1%2B-0969da?style=flat" alt="compat IC 6.1+ / 23.1 / 25.1+" align="absmiddle"> <img src="https://img.shields.io/badge/tested%20on-IC%2025.1-2ea44f?style=flat" alt="tested on IC 25.1" align="absmiddle"><br><br>
-      Unified dual-engine pure-SKILL Chinese schematic annotation plugin — auto-uses IC25.1+ native TrueType labels when ready and falls back to pre-IC25.1 external TTF vector overlays, with tight selectable bounding boxes, native <code>Shift+N</code>/<code>N</code> jump and <code>q</code>/<code>m</code>/<code>c</code>/<code>Del</code>/<code>u</code> workflows, dark UTF-8 GTK3/Tkinter editor, and <code>schCheck</code>-clean ASCII fallback notices.<br><br>
+      Automatic compatibility layer for Chinese schematic notes — one portable OA format that auto-renders as anti-aliased IC25.1+ native TrueType (<code>geAddHilightLabel</code>) or pre-IC25.1 external TTF vector overlays (even on read-only schematics, live-toggleable in Settings), with tight selectable boxes, native <code>Shift+N</code>/<code>N</code>/<code>q</code>/<code>m</code>/<code>c</code>/<code>Del</code>/<code>u</code> workflows, dark UTF-8 GTK3/Tkinter editor, and <code>schCheck</code>-clean ASCII fallbacks.<br><br>
       <a href="skills/cn_note/README.md">Docs</a> &middot;
       <a href="skills/cn_note/cn_note.il"><code>cn_note.il</code></a>
     </td>

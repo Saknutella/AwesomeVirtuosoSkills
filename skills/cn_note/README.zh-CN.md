@@ -1,14 +1,16 @@
-# CN Note — 统一双引擎原理图中文注释插件（IC25.1+ 原生 TrueType / 老版本矢量覆盖）
+# CN Note — Virtuoso 原理图中文注释自动兼容层插件
 
 ![compat IC 6.1+ / 23.1 / 25.1+](https://img.shields.io/badge/compat-IC%206.1%2B%20%2F%2023.1%20%2F%2025.1%2B-0969da?style=flat) ![tested on IC 25.1](https://img.shields.io/badge/tested%20on-IC%2025.1-2ea44f?style=flat)
 
 [English](README.md) | **简体中文**
 
-专为 Cadence Virtuoso 原理图编辑器打造的**单文件即载即用、统一双引擎**纯 SKILL 中文注释插件（全面兼容 `IC6.1+` / `IC23.1` / `IC25.1+`）：
-- **IC25.1+ 环境（就绪时）**：自动检测并启用原生 TrueType 字体映射（严格版本门控，零用户配置文件修改），直接渲染抗锯齿原生 OA 标签。
-- **Pre-IC25.1 或回退环境**：无缝回退至外置 TTF/OTF/TTC 矢量覆盖层（`geCreateHilightSet`），配合紧贴文字的可选边框（`fg~>bBox == bboxRect~>bBox`）与 `schCheck` 零报错 ASCII 回退提示。
+专为 Cadence Virtuoso 原理图编辑器打造的**单文件即载即用、跨版本自动兼容层**纯 SKILL 中文注释插件（全面兼容 `IC6.1+` / `IC23.1` / `IC25.1+`）：
+- **统一便携 OA 存储格式**：所有注释均以同一便携 `figGroup` 结构保存（紧贴文字的可选 `annotate/drawing8` 边框 + 严丝合缝的隐藏 ASCII 回退标签，`fg~>bBox == bboxRect~>bBox`，`schCheck => (0 0)`）。
+- **IC25.1+ 环境（就绪时）**：自动通过 `geAddHilightLabel` 渲染抗锯齿、支持单条配色的 **IC25.1+ 原生 TrueType** —— **零数据库修改，只读原理图同样完美显示**！
+- **Pre-IC25.1 或回退环境**：同一份原理图自动切换为 **外置 TTF 矢量覆盖层**（`geAddHilightPath` / `geAddHilightPolygon`），同样零数据库修改、只读安全！
+- **一键实时切换**：通过 `AwesomeSkills -> CN Note -> Settings -> Render Mode` 可在 `Auto`、`Native TTF (IC25.1+)` 与 `Pre-IC25.1 Vector Overlay` 间实时刷新全部已打开原理图。
 
-| 双引擎原生 TrueType & 矢量渲染 + GTK3 编辑器 | 未加载插件时的回退视图（`schCheck => (0 0)`） |
+| IC25.1+ 抗锯齿原生 TrueType + 紧贴可选边框 + 深色 GTK3 编辑器 | 未加载插件时的回退视图（`schCheck => (0 0)`） |
 | :---: | :---: |
 | ![CN Note 总览](assets/cn_note_overview.png) | ![CN Note 回退视图](assets/cn_note_fallback.png) |
 
@@ -35,38 +37,34 @@ load("/path/to/AwesomeVirtuosoSkills/skills/cn_note/cn_note.il")
 | 操作 | 原生交互方式 |
 |---|---|
 | **放置** | 按 **`Shift+N`**、**`N`** 或 **`Shift+L`** 打开原生 Note 表单，点击顶部 **`CN Note v2 (Chinese)...`** 按钮（自动退出原生命令并拉起深色高对比度 UTF-8 中文编辑器）。 |
-| **选中** | 点击文字或紧贴文字的柔和边框（`annotate/drawing8`，无此层自动回退 `text/drawing`），或直接框选——即使 1–4 字符短文本选中框也零外溢。 |
-| **编辑** | 选中中文注释后按 **`q`** —— 打开预填好文本、渲染引擎（`auto`/`native`/`overlay`）、字体、风格、颜色、字号与方向的 UTF-8 编辑器，并支持原地 **`native <-> overlay`** 跨引擎切换；选中其他器件按 `q` 仍执行原生属性编辑（与 `VPWL Visual Editor` 无缝共存）。 |
+| **选中** | 点击柔和可选边框（`annotate/drawing8`，无此层自动回退 `text/drawing`）内部或边线，或直接框选——即使 1–4 字符短文本选中框也零外溢。 |
+| **编辑** | 选中中文注释后按 **`q`** —— 打开预填好文本、字体、风格（常规/粗体）、颜色、字号与方向的 UTF-8 编辑器；选中其他器件按 `q` 仍执行原生属性编辑（与 `VPWL Visual Editor` 无缝共存）。 |
 | **移动** | 按 **`m`** 或 **`Shift+M`** —— 整体平移注释且不拉扯变形，覆盖层自动同步。 |
 | **复制** | 按 **`c`** —— 完整复制注释与 UTF-8 元数据，覆盖层自动同步。 |
 | **删除 / 撤销** | 按 **`Del`** / **`BackSpace`**（零残留孤立图形）及 **`u`** 撤销均自动同步。 |
-| **切换引擎 / 禁用** | 在 `AwesomeSkills -> CN Note -> Settings ▸` 中可一键 **`Cycle Render Engine [Auto]`**、查看 **`Native TTF Setup Guide (IC25.1+)...`**，或在 `Manage Skills ▸` 中随时开关 **`[ON] CN Note`**（也可在 CIW 执行 `cnV2Uninstall()`）。 |
+| **切换渲染模式 / 禁用** | 在 `AwesomeSkills -> CN Note -> Settings ▸` 中点击 **`Render Mode: Auto [Native TTF]`** 即可实时切换全部打开原理图的渲染引擎（支持只读视图），或查看 **`Native TTF Setup Guide (IC25.1+)...`**、在 `Manage Skills ▸` 中随时开关 **`[ON] CN Note`**（也可在 CIW 执行 `cnV2Uninstall()`）。 |
 
 ---
 
 ## 核心特性
 
-### 1. 自动双引擎：IC25.1+ 原生 TrueType + Pre-IC25.1 矢量覆盖层
-- **自动版本与 Fontconfig 检测（默认 `Auto`）**：
-  - 在 **IC25.1+** 下，所有 `graphic.fontsOverride*` 调用均经过严格版本与 `envIsVal` 门控；加载时自动在 `/tmp/cn_note_<user>_<hash>/` 生成临时 3 行可变字体过滤配置 `fonts_no_vf.conf`（绝不修改 `~/.config/fontconfig/` 或 `~/.cdsenv`），动态发现静态中文字体 PostScript 名称（如 `Sarasa-UI-SC-Regular` / `Sarasa-UI-SC-Bold`），会话干净时自动启用原生 TrueType 标签。
-  - 在 **IC6.1 / IC23.1**（或会话启动时已被可变字体污染的 IC25.1 环境）下，`Auto` 自动零警告回退至 **外置 TTF 矢量覆盖模式**。
-- **全局与单条引擎自由切换**：
-  - 既可在编辑器中逐条指定 `auto` / `native` / `overlay`（支持 `q` 编辑时一键跨引擎无损转换），也可通过 `Settings -> Cycle Render Engine` 全局切换。
-  - IC25.1+ 原生就绪时自动跳过 `native` 标签的重复叠加；若将含 `native` 标签的原理图拿到老版本 Virtuoso 打开，仍自动渲染清晰矢量覆盖层！
+### 1. 跨版本自动兼容层（IC6.1+ / IC23.1 / IC25.1+）
+- **同一份原理图，全版本自动适配**：保存一次原理图，**IC25.1+** 同事打开自动看到 `geAddHilightLabel` 渲染的抗锯齿原生 TrueType，**IC6.1 / IC23.1** 同事打开自动看到高清外置 TTF 矢量覆盖层，**未安装插件**的同事看到干净可读的 ASCII 回退提示且 **`schCheck => (0 0)`** —— 全程不修改只读原理图数据库！
+- **零用户配置侵入**：所有 `graphic.fontsOverride*` 调用均经过严格版本与 `envIsVal` 门控。IC25.1+ 干净会话加载时自动在 `/tmp` 生成 3 行临时可变字体过滤配置 `fonts_no_vf.conf` 并动态发现静态中文字体（如 `Sarasa-UI-SC-Regular` / `Sarasa-UI-SC-Bold`）；若会话启动时已被可变字体污染，`Auto` 自动零警告回退至矢量覆盖层。
+- **双模式样式全对齐**：两种渲染引擎均完整支持 5 种配色（白/绿/黄/青/红）、常规（`stroke`）/ 粗体（`solid`）、多行文本、下划线原样显示（`VDD_1V2` 不误触上划线）、全部 9 种对齐方式与全部方向（`R0`–`MY`）。
 
-### 2. 紧贴可选边框与无插件安全协作
-- **零外溢精准选中框**：覆盖层注释存为标准 `figGroup`（`annotate/drawing8` 柔和边框 + `text/drawing1` 隐藏占位标签），占位标签自动适配缩放至严格落于边框内部（`fg~>bBox == bboxRect~>bBox`，覆盖全部 9 种对齐 × 6 种方向，短文本 `"AAAA"` / `"中"` 亦严丝合缝）。
-- **无插件安全协作与 `schCheck => (0 0)`**：在未加载本插件的机器上打开同一原理图，仅显示清晰可读的 ASCII 回退提示（`[CNNote] Install cnfont_v2 SKILL to view` 或自定义回退文本），`Check and Save` 保持零报错零警告。
-- **回退预览模式**：随时通过 `AwesomeSkills -> CN Note -> Toggle Fallback Preview (No-SKILL View)` 预览无插件视图。
+### 2. 像素级紧贴选中框与回退预览
+- **零外溢选中框（`fg~>bBox == bboxRect~>bBox`）**：隐藏 ASCII 回退标签（`text/drawing1`）自动缩放换行以严格落于边框内部（`lbl~>height >= 1 DBU`），彻底消除短文本（如 `"AAAA"`、`"中"`）的宽大选中框。
+- **回退预览模式**：随时通过 `AwesomeSkills -> CN Note -> Toggle Fallback Preview (No-SKILL View)` 预览无插件同事看到的真实视图。
 
-### 3. 高对比度深色 UTF-8 编辑器与动态外置字体
-- **绕过 Virtuoso `LANG=C` 乱码限制**：内嵌异步 **GTK3**（首选，深色高对比度下拉菜单）/ **Tkinter**（自动降级）中文编辑器，支持中文输入法、剪贴板粘贴与多行编辑，并内置原生 Virtuoso `\uXXXX` 回退表单。
-- **仓库零大体积字体文件**：自动扫描 `$HOME/.local/share/fonts`、`$HOME/.fonts`、`/usr/share/fonts` 与 `fc-match :lang=zh-cn`，并支持随时注册自定义 TTF/OTF/TTC 字体：
+### 3. 深色高对比度 UTF-8 编辑器、`/tmp` 自愈解压与外置字体
+- **绕过 Virtuoso `LANG=C` 乱码限制**：内嵌异步 **GTK3**（首选，`STYLE_PROVIDER_PRIORITY_USER` 深色 CSS，即使系统强制浅色 `GTK_THEME=Adwaita` 下拉菜单也清晰锐利）/ **Tkinter**（自动降级）中文编辑器，并内置原生 Virtuoso `\uXXXX` 回退表单。
+- **单文件自愈解压**：`cn_note.il` 内嵌 `cn_gui.py` 与 `ttf_vectorize.py`（`zlib9 + base64`），按需原子解压至 `$TMPDIR/cn_note_<user>_<hash>/`（默认 `/tmp/...`），不污染 `~/.cache`、用户配置文件或只读仓库目录；若 `/tmp` 在长会话中被系统定时清理，下次调用自动秒级重新解压自愈。
+- **动态外置字体发现**：自动扫描 `$HOME/.local/share/fonts`、`$HOME/.fonts`、`/usr/share/fonts` 与 `fc-match :lang=zh-cn`，仓库零二进制字体文件；可随时注册自定义字体：
   ```lisp
   cnV2RegisterFont("my-kai" "/path/to/MyFont.ttf")
   cnV2RegisterFont("noto-sc" "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc" ?ttcIndex 2)
   ```
-- **只读环境友好**：单文件 `cn_note.il` 内嵌 `cn_gui.py` 与 `ttf_vectorize.py`（`zlib9 + base64`），运行时按需原子解压至独立 `/tmp/cn_note_<user>_<hash>/` 目录，不污染 `~/.cache`、用户配置文件或只读仓库目录。
 
 ---
 

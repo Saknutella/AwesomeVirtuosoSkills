@@ -44,6 +44,10 @@ unless(boundp('cnV2RenderEngine)
   cnV2RenderEngine = 'auto
 )
 
+unless(boundp('cnV2NativeFallbackWarned)
+  cnV2NativeFallbackWarned = nil
+)
+
 ;; ----------------------------------------------------------------------------
 ;; Pure-SKILL UTF-8 <-> Unicode Codepoint Codec
 ;; ----------------------------------------------------------------------------
@@ -586,18 +590,61 @@ procedure(cnV2NormalizeEngine(engine)
 )
 
 ;; Resolve effective rendering engine: 'native (IC25.1+ Native TrueType) or 'overlay (Pre-IC25.1 Vector).
+;; Never returns 'native if IC25.1+ Native TrueType is not ready (warns gently once and falls back to 'overlay).
 procedure(cnV2ResolveEngine(@optional (requested nil))
-  let((req)
+  let((req natReady)
     req = if(requested != nil then cnV2NormalizeEngine(requested) else cnV2NormalizeEngine(cnV2RenderEngine))
+    natReady = and(
+      isCallable('cnV2VersionAtLeast)
+      car(errset(cnV2VersionAtLeast(25 1)))
+      isCallable('cnV2NativeIsReady)
+      car(errset(cnV2NativeIsReady()))
+    )
+    when(natReady
+      cnV2NativeFallbackWarned = nil
+    )
     cond(
-      (req == 'native  'native)
-      (req == 'overlay 'overlay)
-      (t
-        if(isCallable('cnV2NativeIsReady) && car(errset(cnV2NativeIsReady())) then
+      (req == 'overlay
+        'overlay
+      )
+      (req == 'native
+        if(natReady then
           'native
         else
+          unless(cnV2NativeFallbackWarned
+            cnV2NativeFallbackWarned = t
+            warn("[cnfont_v2] Native TrueType is not ready in this session; falling back to Pre-IC25.1 Vector Overlay.\n")
+          )
           'overlay
         )
+      )
+      (t
+        if(natReady then 'native else 'overlay)
+      )
+    )
+  )
+)
+
+procedure(cnV2CompatModeLabel()
+  let((isIc25 req eff)
+    isIc25 = and(isCallable('cnV2VersionAtLeast) car(errset(cnV2VersionAtLeast(25 1))))
+    req = cnV2NormalizeEngine(cnV2RenderEngine)
+    eff = cnV2ResolveEngine(req)
+    cond(
+      (!isIc25
+        "Pre-IC25.1 Vector Overlay"
+      )
+      (req == 'auto && eff == 'native
+        "Auto [Native TrueType]"
+      )
+      (req == 'auto
+        "Auto [Pre-IC25.1 Vector Overlay]"
+      )
+      (req == 'native && eff == 'native
+        "Native TrueType"
+      )
+      (t
+        "Pre-IC25.1 Vector Overlay"
       )
     )
   )
@@ -811,8 +858,8 @@ procedure(cnV2ReadNoteProps(obj)
       return(nil)
     )
     backend = cnV2GetPropVal(lbl "cnV2Backend" nil)
-    unless(stringp(backend) && member(backend list("native" "overlay"))
-      backend = "overlay"
+    unless(stringp(backend) && member(backend list("universal" "native" "overlay"))
+      backend = "universal"
     )
     engine = cnV2GetPropVal(lbl "cnV2Engine" nil)
     unless(stringp(engine) && member(engine list("auto" "native" "overlay"))
@@ -850,7 +897,7 @@ procedure(cnV2ReadNoteProps(obj)
     fallback = cnV2GetPropVal(lbl "cnV2Fallback" nil)
     unless(stringp(fallback) && strlen(fallback) > 0
       oaLbl = car(errset(lbl~>theLabel))
-      fallback = if(backend == "overlay" && stringp(oaLbl) && strlen(oaLbl) > 0 then oaLbl else cnV2DefaultFallback)
+      fallback = if(backend != "native" && stringp(oaLbl) && strlen(oaLbl) > 0 then oaLbl else cnV2DefaultFallback)
     )
 
     return(list(nil
@@ -917,14 +964,19 @@ procedure(cnV2FallbackBBox(pt height)
   )
 )
 
+;; Universal Portable OA Note Creation (Unified Automatic Compatibility Layer).
+;; ALWAYS stores ONE portable figGroup (tight bboxRect + fitted hidden ASCII fallbackLabel)
+;; so the exact same saved schematic:
+;;   - Shows clean ASCII fallback when opened WITHOUT SKILL (schCheck => (0 0))
+;;   - Auto-renders crisp IC25.1+ Native TrueType via geAddHilightLabel on IC25.1+
+;;   - Auto-renders Pre-IC25.1 External TTF Vector Overlay on IC6.1/IC23.1 (or when toggled)
 procedure(cnV2CreateNote(cv pt text
                          @key (height 0.1) (font "sarasa-regular")
                               (style "stroke") (color "white")
                               (justify "lowerLeft") (orient "R0")
                               (lineSpacing 1.25) (fallback nil)
                               (engine nil) (allowIpc t))
-  prog((reqEng effEng oaFont lpp boxLpp noticeText textStr styleStr colorStr
-        lbl paddedBB rect fg fgName)
+  prog((lpp boxLpp noticeText textStr styleStr colorStr lbl paddedBB rect fg fgName)
     unless(cv && isCallable('dbobjectp) && dbobjectp(cv)
       warn("cnV2CreateNote: invalid or nil cellView\n")
       return(nil)
@@ -951,39 +1003,7 @@ procedure(cnV2CreateNote(cv pt text
 
     textStr = if(stringp(text) then text else cnV2CodepointsToUtf8(text))
     noticeText = if(stringp(fallback) && strlen(fallback) > 0 then fallback else cnV2DefaultFallback)
-    reqEng = if(engine != nil then cnV2NormalizeEngine(engine) else cnV2NormalizeEngine(cnV2RenderEngine))
-    effEng = cnV2ResolveEngine(reqEng)
 
-    ;; ------------------------------------------------------------------
-    ;; Engine A: IC25.1+ Native TrueType OA Label (crisp native CJK!)
-    ;; ------------------------------------------------------------------
-    when(effEng == 'native
-      oaFont = if(styleStr == "solid" then "roman" else "stick")
-      lbl = car(errset(dbCreateLabel(cv list("text" "drawing") pt textStr justify orient oaFont float(height))))
-      unless(lbl
-        warn("cnV2CreateNote: dbCreateLabel failed in native mode\n")
-        return(nil)
-      )
-      errset(lbl~>isOverbar = nil)
-      cnV2WriteNoteProps(lbl
-        ?text textStr
-        ?font font
-        ?style styleStr
-        ?color colorStr
-        ?height float(height)
-        ?justify justify
-        ?orient orient
-        ?lineSpacing float(lineSpacing)
-        ?fallback noticeText
-        ?backend "native"
-        ?engine reqEng)
-      cnV2RefreshAfterMutation(cv allowIpc)
-      return(lbl)
-    )
-
-    ;; ------------------------------------------------------------------
-    ;; Engine B: Pre-IC25.1 External TTF Vector Overlay + Tight FigGroup
-    ;; ------------------------------------------------------------------
     lpp = cnV2ResolveFallbackLpp(cv)
     lbl = car(errset(dbCreateLabel(cv lpp pt noticeText justify orient "stick" float(height))))
     unless(lbl
@@ -1002,8 +1022,8 @@ procedure(cnV2CreateNote(cv pt text
       ?orient orient
       ?lineSpacing float(lineSpacing)
       ?fallback noticeText
-      ?backend "overlay"
-      ?engine reqEng)
+      ?backend "universal"
+      ?engine (if engine != nil then cnV2NormalizeEngine(engine) else 'auto))
 
     paddedBB = if(isCallable('cnV2ComputeNoteBBox) then
                  car(errset(cnV2ComputeNoteBBox(cv lbl allowIpc)))
@@ -1046,7 +1066,7 @@ procedure(cnV2EditNote(obj
                        @key text height font style color justify orient
                             lineSpacing fallback engine (allowIpc t))
   prog((lbl fg rect props cv newText newH newFont newStyle newColor newJust newOrient newLS newFb
-        curBackend reqEng targetEff oaFont newBB newObj)
+        isLegacyNative oaFont newBB)
     lbl = cnV2ResolveNoteLabel(obj)
     unless(lbl
       warn("cnV2EditNote: object is not a cnfont_v2 note\n")
@@ -1070,31 +1090,9 @@ procedure(cnV2EditNote(obj
     newLS = if(numberp(lineSpacing) && lineSpacing > 0.0 then float(lineSpacing) else props->lineSpacing)
     newFb = if(stringp(fallback) && strlen(fallback) > 0 then fallback else props->fallback)
 
-    curBackend = if(props->backend == "native" then 'native else 'overlay)
-    reqEng = if(engine != nil then cnV2NormalizeEngine(engine) else cnV2NormalizeEngine(props->engine))
-    targetEff = if(engine != nil then cnV2ResolveEngine(reqEng) else curBackend)
-
-    ;; Cross-engine conversion ('native <-> 'overlay) at exact same anchor: create new first, then delete old
-    when(targetEff != curBackend
-      newObj = cnV2CreateNote(cv props->xy newText
-        ?height newH
-        ?font newFont
-        ?style newStyle
-        ?color newColor
-        ?justify newJust
-        ?orient newOrient
-        ?lineSpacing newLS
-        ?fallback newFb
-        ?engine targetEff
-        ?allowIpc allowIpc)
-      when(newObj
-        cnV2DeleteNote(if(fg then fg else lbl))
-      )
-      return(newObj)
-    )
-
-    ;; In-place update for Native TrueType label
-    when(curBackend == 'native
+    ;; Backward-compatible in-place edit for older standalone OA native labels (on text/drawing, no figGroup)
+    isLegacyNative = and(null(fg) props->backend == "native" car(errset(lbl~>lpp)) == list("text" "drawing"))
+    when(isLegacyNative
       oaFont = if(newStyle == "solid" then "roman" else "stick")
       errset(lbl~>theLabel = newText)
       errset(lbl~>height = newH)
@@ -1113,12 +1111,12 @@ procedure(cnV2EditNote(obj
         ?lineSpacing newLS
         ?fallback newFb
         ?backend "native"
-        ?engine reqEng)
+        ?engine 'auto)
       cnV2RefreshAfterMutation(cv allowIpc)
       return(lbl)
     )
 
-    ;; In-place update for Overlay figGroup note (update bboxRect + re-fit fallbackLabel strictly inside!)
+    ;; Standard universal figGroup note update (recomputes tight bboxRect & re-fits fallbackLabel!)
     errset(lbl~>theLabel = newFb)
     errset(lbl~>height = newH)
     errset(lbl~>justify = newJust)
@@ -1135,8 +1133,8 @@ procedure(cnV2EditNote(obj
       ?orient newOrient
       ?lineSpacing newLS
       ?fallback newFb
-      ?backend "overlay"
-      ?engine reqEng)
+      ?backend "universal"
+      ?engine 'auto)
 
     when(isCallable('cnV2ComputeNoteBBox)
       newBB = car(errset(cnV2ComputeNoteBBox(cv lbl allowIpc)))

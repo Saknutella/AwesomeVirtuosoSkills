@@ -70,13 +70,14 @@ procedure(cnV2CellViewNoteFingerprint(cv)
 ;; or preview state flipped. Even when modifiedCounter changes (e.g. wire edit),
 ;; skips re-rendering if the v2 note fingerprint is unchanged.
 procedure(cnV2SyncCellView(cv @optional (force nil) (allowIpc t))
-  prog((curMod curLen curPrev prev prevMod prevLen prevFp prevPrev fp)
+  prog((curMod curLen curPrev curEng prev prevMod prevLen prevFp prevPrev prevEng fp)
     unless(cv && isCallable('dbobjectp) && dbobjectp(cv)
       return(nil)
     )
     curMod = car(errset(cv~>modifiedCounter))
     curLen = length(car(errset(cv~>shapes)))
     curPrev = (cnV2PreviewFallback != nil)
+    curEng = if(isCallable('cnV2ResolveEngine) then cnV2ResolveEngine(cnV2RenderEngine) else 'overlay)
     prev = cnV2SyncState[cv]
 
     when(prev && !force
@@ -84,7 +85,8 @@ procedure(cnV2SyncCellView(cv @optional (force nil) (allowIpc t))
       prevLen = nth(1 prev)
       prevFp = nth(2 prev)
       prevPrev = nth(3 prev)
-      when(curMod == prevMod && curLen == prevLen && curPrev == prevPrev
+      prevEng = nth(4 prev)
+      when(curMod == prevMod && curLen == prevLen && curPrev == prevPrev && curEng == prevEng
         return(nil)
       )
     )
@@ -93,13 +95,14 @@ procedure(cnV2SyncCellView(cv @optional (force nil) (allowIpc t))
     when(prev && !force
       prevFp = nth(2 prev)
       prevPrev = nth(3 prev)
-      when(equal(fp prevFp) && curPrev == prevPrev
-        cnV2SyncState[cv] = list(curMod curLen fp curPrev)
+      prevEng = nth(4 prev)
+      when(equal(fp prevFp) && curPrev == prevPrev && curEng == prevEng
+        cnV2SyncState[cv] = list(curMod curLen fp curPrev curEng)
         return(nil)
       )
     )
 
-    cnV2SyncState[cv] = list(curMod curLen fp curPrev)
+    cnV2SyncState[cv] = list(curMod curLen fp curPrev curEng)
     when(isCallable('cnV2RenderCellView)
       car(errset(cnV2RenderCellView(cv allowIpc)))
     )
